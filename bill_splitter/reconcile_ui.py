@@ -12,8 +12,8 @@ from openpyxl.utils import get_column_letter
 
 from .reconcile import (
     SUPPLIER_COLUMNS, UNIT_COLUMN, Reconciliation, SupplierColumnsError, SupplierMapping,
-    export_reconciliation, product, read_source, save_aliases, school_note, supplier_choices,
-    supplier_headers, supplier_name,
+    export_reconciliation, load_product_mappings, product, read_product_mappings, read_source,
+    save_aliases, school_note, supplier_choices, supplier_headers, supplier_name,
 )
 
 
@@ -157,6 +157,161 @@ def choose_supplier_columns(parent, path, sheets, initial=None):
     return result
 
 
+def manage_product_mappings(parent, path):
+    try:
+        mappings = load_product_mappings(path)
+    except (OSError, ValueError) as error:
+        messagebox.showerror('无法读取商品名称对应', str(error), parent=parent)
+        return False
+
+    dialog = tk.Toplevel(parent)
+    dialog.title('全局商品名称对应')
+    dialog.geometry('780x480')
+    dialog.minsize(660, 400)
+    dialog.transient(parent)
+    body = ttk.Frame(dialog, padding=16)
+    body.pack(fill='both', expand=True)
+    search, purchase, sale, count = (tk.StringVar(dialog) for _ in range(4))
+    selected = None
+    changed = False
+
+    toolbar = ttk.Frame(body)
+    toolbar.pack(fill='x', pady=(0, 8))
+    ttk.Label(toolbar, text='搜索采购或销售名称').pack(side='left')
+    search_entry = ttk.Entry(toolbar, textvariable=search)
+    search_entry.pack(side='left', fill='x', expand=True, padx=8)
+    listing = ttk.Frame(body)
+    listing.pack(fill='both', expand=True)
+    tree = ttk.Treeview(listing, columns=('purchase', 'sale'), show='headings', selectmode='browse')
+    tree.heading('purchase', text='采购名称')
+    tree.heading('sale', text='销售名称')
+    tree.column('purchase', width=300)
+    tree.column('sale', width=380)
+    vertical = ttk.Scrollbar(listing, command=tree.yview)
+    horizontal = ttk.Scrollbar(listing, orient='horizontal', command=tree.xview)
+    tree.configure(yscrollcommand=vertical.set, xscrollcommand=horizontal.set)
+    tree.grid(row=0, column=0, sticky='nsew')
+    vertical.grid(row=0, column=1, sticky='ns')
+    horizontal.grid(row=1, column=0, sticky='ew')
+    listing.rowconfigure(0, weight=1)
+    listing.columnconfigure(0, weight=1)
+    ttk.Label(body, textvariable=count).pack(anchor='w', pady=(4, 8))
+
+    editor = ttk.Frame(body)
+    editor.pack(fill='x')
+    for index, (label, value) in enumerate((('采购名称', purchase), ('销售名称', sale))):
+        column = index * 2
+        ttk.Label(editor, text=label).grid(row=0, column=column, padx=(0, 6))
+        ttk.Entry(editor, textvariable=value).grid(row=0, column=column + 1, sticky='ew', padx=(0, 10))
+        editor.columnconfigure(column + 1, weight=1)
+
+    def refresh(*_):
+        tree.delete(*tree.get_children())
+        query = product(search.get())
+        for key, pair in sorted(mappings.items(), key=lambda item: item[1][0]):
+            if not query or any(query in product(name) for name in pair):
+                tree.insert('', 'end', iid=key, values=pair)
+        if selected is not None and tree.exists(selected):
+            tree.selection_set(selected)
+        count.set(f'显示 {len(tree.get_children())} 条，共 {len(mappings)} 条')
+
+    def new():
+        nonlocal selected
+        selected = None
+        tree.selection_remove(*tree.selection())
+        purchase.set('')
+        sale.set('')
+        delete_button.state(['disabled'])
+
+    def select(_event):
+        nonlocal selected
+        if tree.selection():
+            selected = tree.selection()[0]
+            purchase.set(mappings[selected][0])
+            sale.set(mappings[selected][1])
+            delete_button.state(['!disabled'])
+
+    def persist(updated):
+        nonlocal mappings, changed
+        try:
+            save_aliases(path, updated)
+        except OSError as error:
+            messagebox.showerror('无法保存商品名称对应', str(error), parent=dialog)
+            return False
+        mappings = updated
+        changed = True
+        return True
+
+    def save():
+        nonlocal selected
+        pair = purchase.get().strip(), sale.get().strip()
+        key = product(pair[0])
+        if not key or not product(pair[1]):
+            messagebox.showwarning('请填写商品名称', '采购名称和销售名称均须填写。', parent=dialog)
+            return
+        if key in mappings and key != selected:
+            messagebox.showwarning('采购名称已存在', '请选中该记录后修改。', parent=dialog)
+            return
+        updated = mappings.copy()
+        if selected is not None:
+            del updated[selected]
+        updated[key] = pair
+        if persist(updated):
+            selected = key
+            delete_button.state(['!disabled'])
+            refresh()
+
+    def delete():
+        if selected is None or not messagebox.askyesno(
+                '删除商品名称对应', f'删除「{mappings[selected][0]}」的对应关系？', parent=dialog):
+            return
+        updated = mappings.copy()
+        del updated[selected]
+        if persist(updated):
+            new()
+            refresh()
+
+    def import_excel():
+        filename = filedialog.askopenfilename(parent=dialog, filetypes=[('Excel 工作簿', '*.xlsx')])
+        if not filename:
+            return
+        try:
+            imported = read_product_mappings(filename)
+        except Exception as error:
+            messagebox.showerror('无法导入商品名称对应', str(error), parent=dialog)
+            return
+        conflicts = sum(key in mappings and product(mappings[key][1]) != product(pair[1])
+                        for key, pair in imported.items())
+        if conflicts and not messagebox.askyesno('更新已有对应',
+                f'有 {conflicts} 条采购名称已对应其他销售名称。用 Excel 中的对应关系更新？', parent=dialog):
+            return
+        updated = mappings | imported
+        if updated != mappings and persist(updated):
+            new()
+            search.set('')
+            refresh()
+            messagebox.showinfo('导入完成', f'已导入 {len(imported)} 条商品名称对应。', parent=dialog)
+        elif updated == mappings:
+            messagebox.showinfo('没有需要保存的记录', 'Excel 中没有新增或变更的对应关系。', parent=dialog)
+
+    ttk.Button(toolbar, text='导入 Excel', command=import_excel).pack(side='right')
+    buttons = ttk.Frame(body)
+    buttons.pack(fill='x', pady=(8, 0))
+    ttk.Button(buttons, text='新增', command=new).pack(side='left')
+    ttk.Button(buttons, text='保存', style='Primary.TButton', command=save).pack(side='left', padx=6)
+    delete_button = ttk.Button(buttons, text='删除', state='disabled', command=delete)
+    delete_button.pack(side='left')
+    ttk.Button(buttons, text='关闭', command=dialog.destroy).pack(side='right')
+    tree.bind('<<TreeviewSelect>>', select)
+    search.trace_add('write', refresh)
+    dialog.bind('<Escape>', lambda _event: dialog.destroy())
+    refresh()
+    dialog.grab_set()
+    search_entry.focus_set()
+    parent.wait_window(dialog)
+    return changed
+
+
 def open_reconciliation(root):
     window = tk.Toplevel(root)
     window.title('供销核对')
@@ -177,6 +332,7 @@ def open_reconciliation(root):
     results = Queue()
     alias_path = Path(os.environ.get('LOCALAPPDATA') or Path.home()) / '案甚财务' / '供销别名.json'
     mapping_path = alias_path.with_name('供应商列对应.json')
+    product_mapping_path = alias_path.with_name('商品名称对应.json')
     files = [('Excel 工作簿', '*.xlsx')]
 
     # Reserve space for review controls before the tables claim the remaining height.
@@ -447,7 +603,9 @@ def open_reconciliation(root):
                     mapping = stored_mapping(profiles, name, supplier_headers(file))
                 suppliers.append((name, read_source(file, mapping=mapping)))
             aliases = json.loads(alias_path.read_text(encoding='utf-8')) if alias_path.exists() else {}
-            results.put((Reconciliation(sales, suppliers, horizon, aliases), None))
+            product_mappings = load_product_mappings(product_mapping_path)
+            results.put((Reconciliation(sales, suppliers, horizon, aliases,
+                                        product_mappings=product_mappings), None))
         except Exception as error:
             results.put((None, error))
 
@@ -613,8 +771,13 @@ def open_reconciliation(root):
         status.set(f'已导出 {len(review.matches)} 行匹配 · {directory}')
         messagebox.showinfo('已导出', str(directory), parent=window)
 
+    def edit_product_mappings():
+        if manage_product_mappings(window, product_mapping_path):
+            status.set('商品名称对应已保存。点击「开始匹配」使用最新对应关系。')
+
     start_button = ttk.Button(actions, text='开始匹配', command=analyze, style='Primary.TButton')
     start_button.pack(side='left', padx=6)
+    ttk.Button(actions, text='全局商品名称对应', command=edit_product_mappings).pack(side='left')
     export_button = ttk.Button(actions, text='导出核对副本', command=export, state='disabled')
     export_button.pack(side='right')
     ttk.Checkbutton(review_actions, text='记住此次学校和商品别名', variable=remember).pack(side='left')

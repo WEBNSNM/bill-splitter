@@ -8,4 +8,5 @@ build/
 dist/
 *.spec
 /tests/*
+!/tests/test_product_mappings.py
 /tools/*

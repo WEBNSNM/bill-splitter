@@ -47,6 +47,47 @@ def product(value):
     return normalize(re.sub(r'^\s*(?:【散】|\[散\])', '', str(value or '')))
 
 
+def load_product_mappings(path):
+    if not path.exists():
+        return {}
+    saved = json.loads(path.read_text(encoding='utf-8'))
+    if not isinstance(saved, dict):
+        raise ValueError('本地商品名称对应表格式无效。')
+    mappings = {}
+    for key, pair in saved.items():
+        if (not isinstance(pair, list) or len(pair) != 2
+                or not all(isinstance(name, str) and product(name) for name in pair)
+                or product(pair[0]) != key):
+            raise ValueError('本地商品名称对应表包含无效记录。')
+        mappings[key] = tuple(pair)
+    return mappings
+
+
+def read_product_mappings(path):
+    workbook = load_workbook(path, read_only=True, data_only=True)
+    try:
+        rows = workbook.worksheets[0].values
+        headers = [str(value or '').strip() for value in next(rows, ())]
+        if any(headers.count(name) != 1 for name in ('采购名称', '销售名称')):
+            raise ValueError('首个工作表的第一行须各有一列「采购名称」和「销售名称」。')
+        purchase_column, sale_column = (headers.index(name) for name in ('采购名称', '销售名称'))
+        mappings = {}
+        for row_number, row in enumerate(rows, start=2):
+            purchase = str(row[purchase_column] or '').strip()
+            sale = str(row[sale_column] or '').strip()
+            if not purchase and not sale:
+                continue
+            key = product(purchase)
+            if not key or not product(sale):
+                raise ValueError(f'第 {row_number} 行须填写有效的采购名称和销售名称。')
+            if key in mappings and product(mappings[key][1]) != product(sale):
+                raise ValueError(f'第 {row_number} 行的采购名称对应了不同的销售名称。')
+            mappings.setdefault(key, (purchase, sale))
+        return mappings
+    finally:
+        workbook.close()
+
+
 def school_note(value):
     return normalize(re.sub(r'附批次|批检|批次|教师|老师|学生|幼儿(?!园)', '', str(value or '')))
 
@@ -244,11 +285,12 @@ class Candidate:
 
 
 class Reconciliation:
-    def __init__(self, sales, suppliers, days, aliases=None):
+    def __init__(self, sales, suppliers, days, aliases=None, *, product_mappings=None):
         self.sales = sales
         self.suppliers = suppliers
         self.days = days
         self.aliases = aliases if aliases is not None else {}
+        self._mapped_products = {key: product(sale) for key, (_, sale) in (product_mappings or {}).items()}
         self.lines = {(i, line.row): line for i, (_, source) in enumerate(suppliers) for line in source.lines}
         self.sale_rows = {line.row: line for line in sales.lines}
         self.matches = {}
@@ -288,13 +330,17 @@ class Reconciliation:
         identity = product(purchase.name)
         keywords = keyword_name(purchase.name)
         known_product = aliases.get('products', {}).get(identity)
+        mapped_product = self._mapped_products.get(identity)
         candidates = []
         for delta in range(self.days + 1):
             for sale in self._by_day[purchase.day + timedelta(days=delta)]:
                 if school and sale.school not in hits:
                     continue
                 sale_product, sale_keywords = self._sale_names[sale.row]
-                exact = bool(identity and (identity == sale_product or known_product == sale_product))
+                if mapped_product is not None and sale_product != mapped_product:
+                    continue
+                exact = mapped_product is not None or bool(
+                    identity and (identity == sale_product or known_product == sale_product))
                 words = product_keywords(keywords, sale_keywords) if not exact else []
                 if not exact and not words:
                     continue
@@ -306,8 +352,14 @@ class Reconciliation:
                     quantity_reason = ('数量一致' if quantity else '数量有差异') + '、采购单位未提供'
                 else:
                     quantity_reason = '数量单位一致' if unit and quantity else '数量或单位有差异'
+                if mapped_product is not None:
+                    product_reason = '全局商品名称对应'
+                elif exact:
+                    product_reason = '商品名或别名吻合'
+                else:
+                    product_reason = '商品关键词：' + '／'.join(words)
                 reason = '、'.join(('校区明确' if school else '校区待核对',
-                                  '商品名或别名吻合' if exact else '商品关键词：' + '／'.join(words),
+                                  product_reason,
                                   f'晚 {delta} 天' if delta else '同日',
                                   quantity_reason,
                                   '规格一致或缺省' if spec else '规格有差异'))
