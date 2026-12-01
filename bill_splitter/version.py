@@ -1,3 +1,3 @@
 APP_NAME = '案甚科技'
-VERSION = '0.3.20'
+VERSION = '0.3.21'
 GITHUB_REPOSITORY = 'WEBNSNM/bill-splitter'

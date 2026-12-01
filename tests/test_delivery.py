@@ -12,7 +12,8 @@ class DeliveryTests(unittest.TestCase):
         s = w.active
         s.append(['配送日期', '订单编号', '客户名', '分类对象', '品类', '商品名', '计量单位', '销售数量', '销售单价(元)', '商品备注'])
         for i, obj in enumerate(objects):
-            s.append(['2026-10-30', str(100+i), '测试学校', obj, '面点豆制品>豆腐', '=商品', '斤', 3, 1.005, '备注'])
+            category = ('面点豆制品>豆腐', '冷冻面点类>馒头', '副食调料>食盐')[i % 3]
+            s.append(['2026-10-30', str(100+i), '测试学校', obj, category, '=商品', '斤', 3, 1.005, '备注'])
             s.cell(s.max_row, 6).data_type = 's'
         w.save(p)
         w.close()
@@ -58,7 +59,13 @@ class DeliveryTests(unittest.TestCase):
             self.assertEqual(s.row_dimensions[5].height, 20)
             self.assertEqual(s.row_dimensions[2].height, 22)
             self.assertEqual(s.row_dimensions[3].height, 22)
-            self.assertEqual(s['G5'].font.sz, 9)
+            self.assertEqual(s['G6'].value, '副食调料')
+            self.assertEqual(w.worksheets[1]['G5'].value, '冷冻面点类')
+            self.assertEqual(w.worksheets[1]['G5'].font.sz, 9)
+            for row in s.iter_rows(min_row=4, max_row=6, min_col=6, max_col=15):
+                for cell in row:
+                    self.assertEqual(cell.font.name, '微软雅黑')
+                    self.assertEqual(cell.font.sz, 9 if cell.coordinate == 'G5' else 11)
             self.assertTrue(s['G5'].alignment.wrap_text)
             for row in s.iter_rows(min_row=1, max_row=3, min_col=6, max_col=15):
                 for cell in row:

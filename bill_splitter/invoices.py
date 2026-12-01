@@ -6,11 +6,19 @@ from pathlib import Path
 
 from pypdf import PdfReader
 
+from .invoice_ocr import read_invoice_images
 
-def invoice_name(pdf):
-    with pdf.open('rb') as stream:
-        pages = PdfReader(stream).pages
-        text = pages[-1].extract_text(extraction_mode='layout')
+VERIFICATION_HEADER = re.compile(r'当\s*日\s*查\s*验\s*次\s*数|查\s*验\s*时\s*间')
+
+
+def _name_from_fields(note, amount):
+    note = re.sub(r'[<>:"/\\|?*\x00-\x1f]', '_', note).strip(' .')
+    if not note:
+        raise ValueError('备注为空')
+    return f'{note}（{amount:.2f}）'
+
+
+def _name_from_text(text):
     match = re.search(r'[（(]\s*小\s*写\s*[）)]\s*[¥￥]?\s*(-?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d{1,2})?)(?=\s|$)', text)
     if not match:
         raise ValueError('找不到小写金额')
@@ -19,38 +27,103 @@ def invoice_name(pdf):
         raise ValueError('无法确定备注栏')
     note = re.sub(r'备\s*注\s*[:：]?', '', area[0], count=1)
     note = ''.join(line.strip() for line in note.splitlines())
-    note = re.sub(r'[<>:"/\\|?*\x00-\x1f]', '_', note).strip(' .')
-    if not note:
-        raise ValueError('备注为空')
     amount = Decimal(match[1].replace(',', ''))
-    return f'{note}（{amount:.2f}）'
+    return _name_from_fields(note, amount)
+
+
+def _pdf_layout(pdf):
+    with pdf.open('rb') as stream:
+        return [page.extract_text(extraction_mode='layout') for page in PdfReader(stream).pages]
+
+
+def _is_verification(pages):
+    return bool(pages and VERIFICATION_HEADER.search('\n'.join(pages[0].splitlines()[:12])))
+
+
+def _name_from_images(pdf):
+    pages = read_invoice_images(pdf)
+    if not _is_verification(pages):
+        raise ValueError('图片中未识别到查验抬头')
+    lines = [
+        re.sub(r'\s+', '', line)
+        for page in pages for line in page.splitlines()
+    ]
+    text = '\n'.join(lines)
+    amount = re.search(r'[（(]小写[）)][¥￥]?(-?\d+(?:,\d{3})*[.．·]\d{2})$', text, re.M)
+    if not amount:
+        raise ValueError('图片中未识别到小写金额')
+    area = re.split(r'^开票人', text[amount.end():], maxsplit=1, flags=re.M)
+    if len(area) != 2:
+        raise ValueError('图片中未识别到备注栏结束位置')
+    note = re.search(r'^(?:备注|注)[:：]?([^\n]*)(?:\n(.*))?$', area[0].strip(), re.M | re.S)
+    if not note:
+        raise ValueError('图片中未识别到备注栏')
+    remark = note[1] + (note[2] or '').replace('\n', '')
+    value = Decimal(amount[1].replace(',', '').replace('．', '.').replace('·', '.'))
+    return _name_from_fields(remark, value)
+
+
+def _invoice_details(pdf):
+    pages = _pdf_layout(pdf)
+    text = '\n'.join(pages)
+    if _is_verification(pages):
+        return _name_from_text(text), True
+    if not text.strip():
+        return _name_from_images(pdf), True
+    return _name_from_text(pages[-1]), False
+
+
+def invoice_name(pdf):
+    stem, verification = _invoice_details(pdf)
+    return stem + '查验' if verification else stem
 
 
 def plan_invoices(paths):
     groups = defaultdict(list)
     errors = []
+    verified = []
     for path in sorted(set(map(Path, paths))):
-        if path.suffix.lower() not in {'.pdf', '.ofd', '.xml'}:
+        suffix = path.suffix.lower()
+        if suffix not in {'.pdf', '.ofd', '.xml'}:
             continue
+        stem = None
+        if suffix == '.pdf':
+            try:
+                stem, verification = _invoice_details(path)
+                if verification:
+                    verified.append((path, stem))
+                    continue
+            except Exception as exc:
+                errors.append(f'{path.name}：{exc}')
+                continue
         number = next((part for part in path.stem.split('_') if part.isdecimal()), None)
         if number:
-            groups[number].append(path)
+            groups[number].append((path, stem))
         else:
             errors.append(f'{path.name}：缺少发票号')
     plans = []
     names = set()
-    for number, files in groups.items():
+    for number, inputs in groups.items():
+        files = [path for path, _ in inputs]
         types = [path.suffix.lower() for path in files]
         try:
             if '.pdf' not in types or len(set(types)) != len(types):
                 raise ValueError('缺少 PDF 或同一格式有多份文件')
-            stem = invoice_name(files[types.index('.pdf')])
+            stem = inputs[types.index('.pdf')][1]
             if stem.casefold() in names:
                 stem += f'_{number}'
             names.add(stem.casefold())
             plans.append([(path, stem + path.suffix) for path in files])
         except Exception as exc:
             errors.append(f'{number}：{exc}')
+    for path, base in verified:
+        stem = base + '查验'
+        sequence = 2
+        while stem.casefold() in names:
+            stem = f'{base}查验_{sequence}'
+            sequence += 1
+        names.add(stem.casefold())
+        plans.append([(path, stem + path.suffix)])
     return plans, errors
 
 

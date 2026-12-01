@@ -86,8 +86,10 @@ def write_sheet(ws, school, day, obj, records):
     header = Alignment(horizontal='left', vertical='center', wrap_text=True)
     for row in ws.iter_rows():
         for cell in row:
-            cell.font = Font(name='微软雅黑', size=9 if cell.column == 7 and 5 <= cell.row < end else 10.5,
-                             bold=cell.row == 4)
+            size = 10.5
+            if 4 <= cell.row < end and 6 <= cell.column <= 15:
+                size = 9 if cell.column == 7 and len(str(cell.value or '')) >= 5 else 11
+            cell.font = Font(name='微软雅黑', size=size, bold=cell.row == 4)
             cell.alignment = header if cell.row in (2, 3, end, end + 1) else centered
             if 4 <= cell.row <= end + 1 and cell.column >= 6:
                 cell.border = border
