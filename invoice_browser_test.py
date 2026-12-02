@@ -5,6 +5,7 @@ import base64
 import json
 import re
 import sys
+import time
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -41,25 +42,45 @@ def click_and_check(page, settings, expected_endpoint, *, manual_timeout=None, r
         )
 
     start = len(requests_log) if requests_log is not None else 0
-    timeout = manual_timeout if manual_timeout is not None else settings.get("timeout_ms")
+    # 接口响应单独设置等待时间：查验接口在服务端较慢，页面级默认 15 秒不够
+    timeout = manual_timeout if manual_timeout is not None else settings.get("timeout_ms", 60000)
+    began = time.monotonic()
+    responses, failures = [], []
+
+    def on_response(response):
+        if matches(response):
+            responses.append(response)
+
+    def on_failed(request):
+        if request.method == settings.get("method", "POST").upper() and endpoint(request.url) == expected_endpoint:
+            failures.append(request.failure)
+
+    page.on("response", on_response)
+    page.on("requestfailed", on_failed)
     try:
-        with page.expect_response(matches, timeout=timeout) as response_event:
-            if manual_timeout is None:
-                click(page, settings.get("selector"), settings["button"])
-            else:
-                page.bring_to_front()
-        response = response_event.value
-    except Exception as error:
-        if "Timeout" not in str(error):
-            raise
-        # 说明点击后页面实际发出了哪些请求，便于判断是没点到还是地址不一致
-        sent = (requests_log or [])[start:][-10:]
-        target = settings.get("selector") or f'按钮「{settings["button"]}」'
-        raise ValueError(
-            f"点击 {target} 后未收到 {expected_endpoint} 的响应。"
-            f"期间页面发出的请求：{sent or '无'}"
-        ) from None
-    return check_response(response, settings)
+        if manual_timeout is None:
+            click(page, settings.get("selector"), settings["button"])
+        else:
+            page.bring_to_front()
+        # 收到响应或请求失败都立即结束等待，不必耗满超时时间
+        while not responses and not failures and (time.monotonic() - began) * 1000 < timeout:
+            page.wait_for_timeout(200)
+    finally:
+        page.remove_listener("response", on_response)
+        page.remove_listener("requestfailed", on_failed)
+    if responses:
+        return check_response(responses[0], settings)
+    # 说明期间页面实际的请求情况，便于判断是没点到、地址不一致、请求失败还是服务端太慢
+    sent = (requests_log or [])[start:][-10:]
+    target = settings.get("selector") or f'按钮「{settings["button"]}」'
+    elapsed = time.monotonic() - began
+    if failures:
+        raise ValueError(f"点击 {target} 后 {expected_endpoint} 请求失败（{failures[0]}），"
+                         f"用时 {elapsed:.0f} 秒。期间页面的请求：{sent}")
+    raise ValueError(
+        f"点击 {target} 后等待 {elapsed:.0f} 秒未收到 {expected_endpoint} 的响应。"
+        f"期间页面的请求：{sent or '无'}"
+    )
 
 
 def check_response(response, settings):
@@ -210,42 +231,69 @@ def print_to_pdf(page, settings):
 
 # 把发票详情区域复制到页面最外层单独打印：保留原有 class 和 data-v 属性以沿用页面样式，
 # canvas（二维码）转成图片，打印时隐藏其他内容和「打印」按钮，返回区域的像素尺寸。
-ISOLATE_ELEMENT = """([selector, hide]) => {
+ISOLATE_ELEMENT = """([selector, hide, padding]) => {
   const source = document.querySelector(selector);
   if (!source) throw new Error('找不到发票详情区域 ' + selector);
   document.getElementById('__invoice_print_root')?.remove();
+  document.getElementById('__invoice_print_style')?.remove();
   const wrapper = document.createElement('div');
   wrapper.id = '__invoice_print_root';
-  // 复制祖先节点的 class 和 data-v 属性，使依赖祖先的页面样式继续生效
+  // 复制弹窗内部祖先的 class 和 data-v 属性，使页面样式继续生效；
+  // 弹窗外框（t-dialog*）不复制，否则会多出边框、圆角和固定宽度
   let holder = wrapper, chain = [];
-  for (let node = source.parentElement; node && node !== document.body; node = node.parentElement) chain.unshift(node);
+  for (let node = source.parentElement; node && node !== document.body; node = node.parentElement) {
+    if ([...node.classList].some((name) => name.startsWith('t-dialog'))) break;
+    chain.unshift(node);
+  }
   for (const node of chain.slice(-3)) {
     const shell = document.createElement('div');
     for (const attr of node.attributes) if (attr.name === 'class' || attr.name.startsWith('data-v')) shell.setAttribute(attr.name, attr.value);
     holder.appendChild(shell); holder = shell;
   }
   const clone = source.cloneNode(true);
+  // canvas 转成图片；页面上隐藏的 canvas（如二维码已另有 img 显示）直接去掉，避免重复
   const canvases = source.querySelectorAll('canvas');
   clone.querySelectorAll('canvas').forEach((canvas, index) => {
+    const original = canvases[index];
+    if (!original || getComputedStyle(original).display === 'none' || !original.offsetWidth) { canvas.remove(); return; }
     const image = document.createElement('img');
-    try { image.src = canvases[index].toDataURL('image/png'); } catch (error) {}
-    image.width = canvases[index].width; image.height = canvases[index].height;
+    try { image.src = original.toDataURL('image/png'); } catch (error) {}
+    image.style.cssText = original.style.cssText;
+    image.width = original.offsetWidth; image.height = original.offsetHeight;
     canvas.replaceWith(image);
   });
-  clone.querySelectorAll(hide).forEach((node) => node.remove());
+  if (hide) clone.querySelectorAll(hide).forEach((node) => node.remove());
   holder.appendChild(clone);
-  const width = source.scrollWidth, height = source.scrollHeight;
-  Object.assign(wrapper.style, {position: 'absolute', left: '0', top: '0', width: width + 'px', background: '#fff'});
+  const width = source.getBoundingClientRect().width || source.scrollWidth;
+  Object.assign(wrapper.style, {position: 'absolute', left: '0', top: '0', boxSizing: 'content-box',
+    width: Math.ceil(width) + 'px', padding: padding + 'px', background: '#fff'});
   const style = document.createElement('style');
   style.id = '__invoice_print_style';
-  style.textContent = '@media print { body > *:not(#__invoice_print_root) { display: none !important; }'
-    + ' #__invoice_print_root, #__invoice_print_root * { visibility: visible !important; }'
-    + ' #__invoice_print_root .t-dialog__body, #__invoice_print_root .invoice-dialog { overflow: visible !important; max-height: none !important; } }'
-    + ' @media screen { #__invoice_print_root { left: -100000px !important; } }';
-  document.getElementById('__invoice_print_style')?.remove();
+  style.textContent = '@media print { html, body { margin: 0 !important; padding: 0 !important; height: auto !important;'
+    + ' overflow: visible !important; background: #fff !important; }'
+    + ' body > *:not(#__invoice_print_root) { display: none !important; }'
+    + ' #__invoice_print_root, #__invoice_print_root * { visibility: visible !important; } }'
+    + ' @media screen { #__invoice_print_root { left: -100000px !important; } }'
+    + ' #__invoice_print_root ::-webkit-scrollbar { display: none !important; }';
   document.head.appendChild(style);
   document.body.appendChild(wrapper);
-  return [wrapper.scrollWidth || width, wrapper.scrollHeight || height];
+  // 展开内部的滚动区（如明细表固定 260px 高），让全部明细都打印出来
+  for (let round = 0; round < 3; round++) {
+    let changed = false;
+    for (const node of [wrapper, ...wrapper.querySelectorAll('*')]) {
+      const computed = getComputedStyle(node);
+      if (/(auto|scroll|hidden)/.test(computed.overflow + computed.overflowY + computed.overflowX)
+          && (node.scrollHeight > node.clientHeight + 1 || node.scrollWidth > node.clientWidth + 1)) {
+        node.style.setProperty('height', 'auto', 'important');
+        node.style.setProperty('max-height', 'none', 'important');
+        node.style.setProperty('overflow', 'visible', 'important');
+        changed = true;
+      }
+    }
+    if (!changed) break;
+  }
+  const box = wrapper.getBoundingClientRect();
+  return [Math.ceil(Math.max(box.width, wrapper.scrollWidth)), Math.ceil(Math.max(box.height, wrapper.scrollHeight))];
 }"""
 
 
@@ -267,10 +315,12 @@ def element_to_pdf(page, settings):
     selector = settings.get("print_area_selector", "#invoice-elm")
     page.locator(selector).first.wait_for(state="visible")
     hide = settings.get("print_hide_selector", "#print-btn, .print-btn")
-    width, height = page.evaluate(ISOLATE_ELEMENT, [selector, hide])
+    width, height = page.evaluate(ISOLATE_ELEMENT, [selector, hide, settings.get("print_padding_px", 24)])
     page.wait_for_timeout(300)   # 等复制出的图片解码
     session = page.context.new_cdp_session(page)
     try:
+        # 明确使用打印样式，避免页面被设置为屏幕媒体时把整页都打印出来
+        session.send("Emulation.setEmulatedMedia", {"media": "print"})
         result = session.send("Page.printToPDF", {
             "printBackground": True,
             "paperWidth": (width + 2) / 96,
@@ -279,7 +329,10 @@ def element_to_pdf(page, settings):
             "pageRanges": "1",
         })
     finally:
-        session.detach()
+        try:
+            session.send("Emulation.setEmulatedMedia", {"media": ""})
+        finally:
+            session.detach()
         page.evaluate("() => { document.getElementById('__invoice_print_root')?.remove();"
                       " document.getElementById('__invoice_print_style')?.remove(); }")
     return base64.b64decode(result["data"])
@@ -328,6 +381,12 @@ def run(browser, settings, sample, report, *, on_manual=None, on_captcha=None, s
             f"console: {message.text[:300]}"))
         page.on("request", lambda request: request.resource_type in ("xhr", "fetch") and requests_log.append(
             f"{request.method} {urlsplit(request.url).path}"))
+        # 记录请求失败及原因（如网络中断、被浏览器取消、跨域失败），区分「慢」和「失败」
+        page.on("requestfailed", lambda request: request.resource_type in ("xhr", "fetch") and requests_log.append(
+            f"失败 {request.method} {urlsplit(request.url).path}：{request.failure}"))
+        page.on("response", lambda response: response.request.resource_type in ("xhr", "fetch")
+                and not response.ok and requests_log.append(
+                    f"HTTP {response.status} {response.request.method} {urlsplit(response.url).path}"))
         page.set_default_timeout(settings.get("timeout_ms", 15000))
         page.goto(settings["url"], wait_until="domcontentloaded")
         # 全程记录导入接口响应：有的页面选完文件就上传，点导入前响应可能已经返回

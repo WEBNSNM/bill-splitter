@@ -41,10 +41,17 @@ def _normalize_radicals(text):
     )
 
 
+def _page_text(page):
+    # 部分浏览器生成的 PDF 在版面模式下提取为空，此时退回普通模式
+    text = page.extract_text(extraction_mode='layout')
+    if not text.strip():
+        text = page.extract_text()
+    return _normalize_radicals(text)
+
+
 def _pdf_layout(pdf):
     with pdf.open('rb') as stream:
-        return [_normalize_radicals(page.extract_text(extraction_mode='layout'))
-                for page in PdfReader(stream).pages]
+        return [_page_text(page) for page in PdfReader(stream).pages]
 
 
 def _is_verification(pages):
