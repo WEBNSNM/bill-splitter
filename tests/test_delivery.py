@@ -96,6 +96,29 @@ class DeliveryTests(unittest.TestCase):
             again = export_delivery(p, root)
             self.assertNotEqual(result['directory'], again['directory'])
 
+    def test_sheet_tabs_sort_by_object_then_date(self):
+        with tempfile.TemporaryDirectory() as t:
+            root = Path(t)
+            p = self.source(root, ('学生', '老师', '活动单', '教师', '学生', '活动单'))
+            with p.open('rb') as source:
+                w = load_workbook(source)
+            for row, day in enumerate(('03', '04', '03', '02', '01', '01'), 2):
+                w.active.cell(row, 1, f'2026-11-{day}')
+            w.save(p)
+            w.close()
+
+            result = export_delivery(p, root)
+            output = next(Path(result['directory']).glob('*.xlsx'))
+            with output.open('rb') as stream:
+                w = load_workbook(stream)
+                tabs = w.sheetnames
+                w.close()
+                self.assertEqual(tabs, [
+                    '2026-11-02教师', '2026-11-04教师',
+                    '2026-11-01学生', '2026-11-03学生',
+                    '2026-11-01活动单', '2026-11-03活动单',
+                ])
+
     def test_unknown_or_conflicting_objects_rejected(self):
         for obj in ('', '教师学生', '未知'):
             with self.subTest(obj=obj), tempfile.TemporaryDirectory() as t:

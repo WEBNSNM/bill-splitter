@@ -194,7 +194,8 @@ def export_delivery(source, output_dir, progress=None):
         for index, (school, batches) in enumerate(groups.items(), 1):
             book = Workbook()
             book.remove(book.active)
-            for (day, obj), records in sorted(batches.items(), key=lambda item: (item[0][0], ('教师', '学生', '活动单').index(item[0][1]))):
+            for day, obj in sorted(batches, key=lambda batch: (('教师', '学生', '活动单').index(batch[1]), batch[0])):
+                records = batches[day, obj]
                 total += write_sheet(book.create_sheet(day.isoformat()+obj), school, day, obj, records)
                 sheets += 1
             filename = re.sub(r'[<>:"/\\|?*\x00-\x1f]', '_', school).strip(' .')[:100] or '学校'

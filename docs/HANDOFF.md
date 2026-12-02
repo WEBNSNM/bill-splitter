@@ -1,5 +1,10 @@
 # Codex 接手记录
 
+## 2026-12-02 · 配送单工作表排序
+
+- 配送单导出先按分类对象排序（教师、学生、活动单），再按配送日期升序。同一张配送单内的明细沿用源表顺序。
+- 用乱序测试数据导出并重新打开工作簿，验证标签顺序。全套 42 项测试通过。本次验证使用测试账单，尚未重新打包 EXE。
+
 ## 2026-12-02 · 发票查验默认配置
 
 - 配置位于 `assets/invoice_check.json`，由 `build.bat`、`wuli.spec` 和 `release.yml` 的 `--add-data` 打包。用户要求配置随项目走，不再手动选择 JSON。`invoice_browser_ui.config_path()` 在源码运行时返回项目内的该文件；打包运行时（`sys.frozen`）返回 EXE 同目录的 `invoice_check.json`，因为 onefile 解压目录是临时的，在那里修改会丢失。`ensure_config` 只在文件缺失时从内置默认复制一份，已有的文件不动，保留手动修改。界面上只显示配置路径和「编辑」按钮（用 notepad.exe 打开）。
