@@ -1,0 +1,33 @@
+{
+  "url": "https://inv-veri.chinatax.gov.cn/fpcygzfw/national-invoice-check",
+  "open_import_selector": "button.button-span:has-text('导入')",
+  "file_selector": ".t-upload input[type=file]",
+  "import": {
+    "button": "导入",
+    "selector": ".t-dialog__confirm",
+    "url": "/fpcy/fileQueryController/v1/fileAnalysis",
+    "success_field": "/code",
+    "success_value": "200"
+  },
+  "page_fields": {
+    "发票号码": ".t-form-item__fphm input",
+    "开票日期": ".t-form-item__kprq input",
+    "金额": ".t-form-item__kpje input"
+  },
+  "captcha_prompt_selector": ".yzm-tips",
+  "captcha_image_selector": "img[width='120'][height='50']",
+  "test_code_selector": ".t-form-item__yzm input",
+  "verify": {
+    "button": "查 验",
+    "selector": ".filters-btns button[type=submit]",
+    "url": "/fpcy/fpcyConctroller/v1/queryFpcyxx",
+    "success_field": "/Response/Data/CyjgMsg",
+    "success_value": "经查验，发票信息一致"
+  },
+  "save_mode": "element",
+  "print_area_selector": "#invoice-elm",
+  "loading_selector": ".t-loading",
+  "print_button": "打印",
+  "print_button_selector": ".print-btn.t-button.t-button--variant-base.t-button--theme-primary.t-size-l",
+  "manual_timeout_ms": 180000
+}

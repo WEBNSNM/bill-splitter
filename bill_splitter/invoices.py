@@ -1,5 +1,6 @@
 import re
 import shutil
+import unicodedata
 from collections import defaultdict
 from decimal import Decimal
 from pathlib import Path
@@ -31,9 +32,19 @@ def _name_from_text(text):
     return _name_from_fields(note, amount)
 
 
+def _normalize_radicals(text):
+    # 浏览器生成的 PDF 常把「日」「小」等字映射成康熙部首码位（如 ⽇ ⼩），只把部首块转回常用汉字，
+    # 其余字符（全角括号、全角数字等）保持原样，避免改变已有命名结果
+    return ''.join(
+        unicodedata.normalize('NFKC', char) if '⺀' <= char <= '⿟' else char
+        for char in text
+    )
+
+
 def _pdf_layout(pdf):
     with pdf.open('rb') as stream:
-        return [page.extract_text(extraction_mode='layout') for page in PdfReader(stream).pages]
+        return [_normalize_radicals(page.extract_text(extraction_mode='layout'))
+                for page in PdfReader(stream).pages]
 
 
 def _is_verification(pages):
@@ -76,6 +87,12 @@ def _invoice_details(pdf):
 def invoice_name(pdf):
     stem, verification = _invoice_details(pdf)
     return stem + '查验' if verification else stem
+
+
+def verification_name(pdf):
+    """源发票对应查验件的文件名主干：备注（小写金额）查验。"""
+    stem, _ = _invoice_details(Path(pdf))
+    return stem + '查验'
 
 
 def plan_invoices(paths):

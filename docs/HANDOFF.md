@@ -1,5 +1,60 @@
 # Codex 接手记录
 
+## 2026-12-02 · 发票查验默认配置
+
+- 配置位于 `assets/invoice_check.json`，由 `build.bat`、`wuli.spec` 和 `release.yml` 的 `--add-data` 打包。用户要求配置随项目走，不再手动选择 JSON。`invoice_browser_ui.config_path()` 在源码运行时返回项目内的该文件；打包运行时（`sys.frozen`）返回 EXE 同目录的 `invoice_check.json`，因为 onefile 解压目录是临时的，在那里修改会丢失。`ensure_config` 只在文件缺失时从内置默认复制一份，已有的文件不动，保留手动修改。界面上只显示配置路径和「编辑」按钮（用 notepad.exe 打开）。
+- 另存默认 `save_mode: "element"`。用户在真实页面上点击「填入并查验」后，详情弹窗一直显示「数据加载中」，报错为「点击打印后页面未发起打印」。用户说明网站的打印本身就生成图片型 PDF，所以改为不经过网站的打印按钮：`wait_until_loaded` 等待 `loading_selector`（默认 `.t-loading`）不可见，最长 `load_timeout_ms` 为 30 秒，超时后继续，报告的 `detail.loaded` 记为 false。`element_to_pdf` 把 `print_area_selector`（默认 `#invoice-elm`）复制到 body 末尾，复制最近 3 层祖先的 class 和 data-v 属性以沿用 scoped 样式，canvas 转成 img，并删除 `print_hide_selector`（默认 `#print-btn, .print-btn`）。打印样式只显示复制出的节点，CDP printToPDF 按元素尺寸输出单页、零边距的 PDF，完成后移除复制的节点。只有 `save_mode: "print_button"` 时才注入 PRINT_HOOK。用用户保存的详情 HTML 做离线验证：1 页，文字可以提取，打印按钮已去掉。保存的 HTML 不带网站 CSS，离线渲染没有样式，所以真实版式和查验件的重命名识别都要在真实页面上确认。
+- `invoices._pdf_layout` 只对 U+2E80–U+2FDF 的部首字符做 NFKC 转换，把 ⽇、⼩、⾦ 转回常用汉字，全角括号等其他字符保持不变。
+- `endpoint()` 只返回路径（去掉查询参数，并去除末尾的 `/`），域名、端口和协议不参与比较。原因是查验接口的域名随地区变化，例如 sichuan、hubei，但路径一致。配置可以只写以 `/` 开头的路径，写完整地址也兼容。新增 2 项测试，共 41 项，全部通过（已在 .venv 中运行）。
+- 默认内容来自用户在真实页面上调好的 test.json。查验成功判断改为 `/Response/Data/CyjgMsg` 等于「经查验，发票信息一致」，依据是用户提供的成功返回。失败时的返回还没有样本，因此暂未改用 `CyjgDm` 代码判断。
+- 验证：39 项单元测试通过，覆盖默认配置完整性、源码运行路径、打包运行路径、只复制一次并保留修改、三处打包脚本包含配置。启动 app.py 实际打开自测窗口：配置路径显示为项目内的 assets 文件，「编辑」调用 notepad.exe 打开该文件，截图确认布局正常。未重新打包 EXE，打包后 EXE 同目录生成配置文件的行为仅由单元测试模拟验证。
+
+## 2026-12-01 · 发票查验浏览器自测
+
+- 打开 `dist/wuli.exe`，在首页点击「发票查验自测」。选择本地 JSON 配置和脱敏 PDF，点击「运行自测」。电脑需安装 Microsoft Edge，运行结果显示在窗口中。
+
+- `invoice_browser_test.py` 使用 Playwright，支持 jQuery、Vue 等网页。测试依赖可通过 `.venv/Scripts/python.exe -m pip install playwright` 安装。
+- 运行 `.venv/Scripts/python.exe invoice_browser_test.py 本地配置.json 脱敏样票.pdf --channel msedge --headed`。可重定向标准输出以保存 JSON 报告。配置和脱敏样票留在本机。
+- 最小配置示例（域名和选择器按部署页面填写）：
+
+  ```json
+  {
+    "url": "http://localhost:8080/verify",
+    "open_import_button": "导入发票",
+    "file_selector": "input[type=file]",
+    "test_code_selector": "[data-testid=test-code]",
+    "test_code": "ABCD",
+    "import": {
+      "button": "导入",
+      "url": "http://localhost:8080/api/import",
+      "success_field": "/code",
+      "success_value": "200"
+    },
+    "verify": {
+      "button": "查验",
+      "url": "http://localhost:8080/api/verify",
+      "success_field": "/result/success",
+      "success_value": true
+    },
+    "result_selector": "[data-testid=verification-result]"
+  }
+  ```
+
+- 接口默认使用 POST，可设置 `method`。同名按钮使用 `open_import_selector` 或各步骤的 `selector`。资源应由配置中的测试页面或测试接口来源提供。页面可配置 `result_selector` 检查打印预览是否出现。
+- `page_fields` 可填写字段名到 CSS 选择器的映射，从页面读取输入框或可见文本。设置 `captcha_prompt_selector` 后，报告会记录页面提示和红色、蓝色或全文规则。省略 `test_code` 时，在 Edge 中手动填写验证码并点击查验，程序等待接口响应。等待默认 180 秒，可用 `manual_timeout_ms` 调整。
+- 已用 Edge 和本机模拟服务验证导入、查验、结果显示，以及 HTTP 200 但业务失败时的报错。尚未与实际部署的测试站点联调。
+- 人工看图输入验证码：配置 `captcha_image_selector`（验证码 img）和 `test_code_selector`，并省略 `test_code`。程序等待 img 的 src 变为 `data:image`，最长 15 秒，`captcha_data_uri: false` 时跳过等待。PNG 和 GIF 直接解码，其他格式改为截图。图片和提示交给窗口中的 `on_captcha` 回调。回调返回 None 时点击图片刷新，返回字符串时填入并查验，等待上限为 `manual_timeout_ms`。不做自动识别，报告也不保存验证码图片。
+- 另存查验结果：在选择源发票时调用 `invoices.verification_name` 生成「备注（金额）查验」。需要另存时，通过 `add_init_script` 把 `window.print` 换成计数器，页面不再弹出系统打印框。配置了 `print_button` 或 `print_button_selector` 时，程序先点击页面上的打印按钮，等待发起打印的页面，包括新打开的打印窗口。随后用 CDP 的 `Page.printToPDF` 按页面的打印样式输出 PDF，保留文字层，再以独占模式写入。有界面的 Edge 已实测可用。`save_mode: "screenshot"` 改为截取 `print_selector` 或 `result_selector` 区域，生成图片 PDF。界面中重名时追加 `_2`、`_3`。命令行使用 `--save-as 路径`。
+- 导入接口返回后，等待 `page_fields` 全部有值再读取，最长 `fill_timeout_ms`，默认 10 秒。走人工输入时，先点击 `captcha_trigger_selector`（缺省为 `test_code_selector`），触发页面加载验证码和提示。原因是用户在真实页面上运行时，读到的字段为空，`.yzm-tips` 等待超时。
+- 按用户要求移除域名限制，并删除请求拦截白名单（context.route）、页面跳转来源检查和 service worker 屏蔽。原因是用户在真实页面上看到「导入成功」，但字段为空。在 Playwright 路由拦截下，multipart 上传的请求体会丢失（`post_data_buffer` 为空，模拟测试已复现），服务器因此收到空文件。现在程序不拦截也不改写任何请求，只用 `expect_response` 监听接口响应。导入步骤的报告中附带接口返回内容，方便排查。
+- 用户确认：在程序打开的 Edge 里手动导入，网站会正常回填；程序自动导入时不回填，验证码面板也已能正常显示。原因推测是原先用 `set_input_files` 直接写入隐藏的 input，绕过了 TDesign Upload 组件的点击流程，组件内部没有记录文件。现在优先点击页面的「选择文件」按钮（`choose_file_selector` / `choose_file_button`），通过 `expect_file_chooser` 设置文件；找不到该按钮时才回退到 `file_selector`。设置文件后先等页面显示文件名，最多 5 秒，再等 `import_delay_ms`（默认 800 毫秒）后点击导入。导入响应返回后再等 `after_import_ms`（默认 1500 毫秒），留给网站完成回填。模拟页面上两种方式都已验证，真实站点待用户复测。
+- 用户复测时，网站回填正常，验证码在 Edge 中出现，但程序窗口中没有显示。开启 `keep_open` 后，出错时报告要等浏览器关闭才显示，所以看不到原因。现在 `on_keep_open(error)` 会把错误立即显示在窗口中。验证码提示、图片和输入框的选择器改为只取 `.first`，避免多个元素同时匹配时 Playwright 严格模式报错。
+- 用户复测时 steps 为空，导入步骤的 expect_response 超时，但 Edge 中的验证码已经出现。推测真实页面在选择文件后就上传，响应在点击导入并开始监听之前已经返回。现在打开页面后立即用 `page.on("response")` 全程记录导入响应：已收到响应时先校验，弹窗「导入」按钮仍可见就照常点击；没收到响应时，点击导入并等待。用户复测发现，真实页面选文件时只做解析，点击导入后才关闭弹窗并回填。上一版因为跳过了导入点击，弹窗遮罩挡住了验证码输入框，导致点击超时。可选配置 `import_dialog_selector`：导入后等待该弹窗隐藏，再继续下一步。超时报错会附带期间页面发出的 xhr/fetch 请求路径。模拟页面上的三种情况均已验证：选择文件即上传、点击导入后上传、回退到隐藏的 input。
+- 程序会记录页面的 pageerror 和控制台 error，写入报告末尾的 `page_errors`，最多 20 条。配置 `"keep_open": true` 后，无论成功还是失败都保留 Edge，界面提示用户手动操作。等用户关闭页面后，程序才关闭上下文并显示报告。已用模拟页面验证：失败后程序等待页面关闭再结束。
+- 字段回填由网站完成，程序不代填。`page_fields` 仅用于记录，读不到值时记为空或 null，流程继续进行，不会中断。
+- 端到端测试脚本仍使用 page.route 模拟站点，因此测试中的上传内容为空。这一点不影响程序正式运行。
+- 验证：34 项单元测试通过（新增 `tests/test_invoice_browser.py`）。用有界面的 Edge 测试，通过 page.route 拦截请求返回模拟页面和接口，未开端口。验证了导入回填，红色提示时换一张变成蓝色提示，填入后查验，以及结果出现。点击打印后另存的 PDF 只含打印区域，文字可以提取。Tk 窗口构建检查通过。尚未在真实页面验证，也未重新打包 EXE。
+
 ## 2026-12-01 · 配送单字体
 
 - 配送单 F–O 列的表头和明细使用 11 号微软雅黑，品类明细单元格显示 5 个及以上字符时使用 9 号。导出测试覆盖 4 字和 5 字的边界。
