@@ -249,7 +249,7 @@ def main():
     invoice_actions.pack(fill='x', pady=12)
     ttk.Button(invoice_actions, text='发票批量重命名', style='Primary.TButton',
                command=lambda: open_invoices(root)).pack(side='left', fill='x', expand=True, ipady=12)
-    ttk.Button(invoice_actions, text='发票查验自测', style='Primary.TButton',
+    ttk.Button(invoice_actions, text='发票查验', style='Primary.TButton',
                command=lambda: open_invoice_browser_test(root)).pack(side='left', fill='x', expand=True, padx=(12, 0), ipady=12)
     ttk.Label(home, text='所有账单均在本机处理，源文件保持原样。', style='Subtitle.TLabel').pack(anchor='w', pady=24)
     panel.pack_forget()

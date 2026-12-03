@@ -9,6 +9,8 @@ import time
 from pathlib import Path
 from urllib.parse import urlsplit
 
+from bill_splitter.invoice_batch import VerificationPaused
+
 
 def endpoint(url):
     """接口只按路径匹配：域名、端口和查询参数在不同地区可能不同，忽略它们。
@@ -83,13 +85,25 @@ def click_and_check(page, settings, expected_endpoint, *, manual_timeout=None, r
     )
 
 
+class CaptchaRejected(ValueError):
+    pass
+
+
 def check_response(response, settings):
     if not response.ok:
+        if response.status == 429:
+            raise VerificationPaused("网站提示请求过于频繁")
         raise ValueError(f"接口返回 HTTP {response.status}")
     if "success_field" in settings:
         actual = pointer(response.json(), settings["success_field"])
         expected = settings["success_value"]
         if type(actual) is not type(expected) or actual != expected:
+            if isinstance(actual, str) and any(word in actual for word in ("频繁", "次数上限", "超过查验次数", "次数已达")):
+                raise VerificationPaused(actual)
+            if isinstance(actual, str) and "验证码" in actual and any(
+                word in actual for word in ("错误", "不正确", "过期", "失效", "不一致", "有误")
+            ):
+                raise CaptchaRejected(actual)
             raise ValueError(f"响应中的业务状态与预期不符：{response.text()[:500]}")
     return response
 
@@ -107,11 +121,13 @@ def captcha_rule(prompt):
 
 def read_captcha(page, settings):
     """读取验证码提示与图片，图片交给人工识别。返回 (提示, 规则, PNG/GIF 字节, src)。"""
-    prompt = ""
-    if settings.get("captcha_prompt_selector"):
-        prompt = read_page_text(page, settings["captcha_prompt_selector"])
+    from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
+
     image = page.locator(settings["captcha_image_selector"]).first
-    image.wait_for(state="visible")
+    try:
+        image.wait_for(state="visible")
+    except PlaywrightTimeoutError as error:
+        raise TimeoutError("等待税务网站显示验证码图片超时。") from error
     if settings.get("captcha_data_uri", True):
         try:
             image.evaluate("(node) => new Promise((resolve, reject) => {"
@@ -126,6 +142,15 @@ def read_captcha(page, settings):
     src = image.get_attribute("src") or ""
     match = re.match(r"data:image/(?:png|gif);base64,(.+)$", src, re.S)
     data = base64.b64decode(match[1]) if match else image.screenshot(type="png")
+    prompt = ""
+    if settings.get("captcha_prompt_selector"):
+        hint = page.locator(settings["captcha_prompt_selector"]).first
+        try:
+            hint.wait_for(state="visible", timeout=3000)
+            prompt = hint.inner_text().strip()
+        except PlaywrightTimeoutError:
+            prompt = "网页未显示验证码提示，请核对 Edge 页面或换一张"
+            return prompt, "未知", data, src
     return prompt, captcha_rule(prompt), data, src
 
 
@@ -600,9 +625,10 @@ def verify_pdf_items(pdf, expected_rows):
         for column, (cell, value) in enumerate(zip(cells, expected), 1):
             if normalize_print_text("".join(cell_text(cell))) != value:
                 raise RuntimeError(f"PDF 明细校验失败：第 {index} 条商品第 {column} 列内容不一致，未保存文件。")
+    return len(rows)
 
 
-def element_to_pdf(page, settings, *, expected_items=()):
+def element_to_pdf(page, settings, *, expected_items=(), on_rows=None):
     """将展开的发票详情按 A4 纵向分页，保留文字层。"""
     from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
 
@@ -682,16 +708,18 @@ def element_to_pdf(page, settings, *, expected_items=()):
                       " document.getElementById('__invoice_print_style')?.remove(); }")
     pdf = base64.b64decode(result["data"])
     if expected_items:
-        verify_pdf_items(pdf, expected_rows)
+        count = verify_pdf_items(pdf, expected_rows)
+        if on_rows:
+            on_rows(count)
     return pdf
 
 
-def save_result_pdf(page, settings, save_as, *, expected_items=()):
+def save_result_pdf(page, settings, save_as, *, expected_items=(), on_rows=None):
     mode = settings.get("save_mode", "element")
     if mode == "element":
         if not expected_items:
             raise RuntimeError("未取得可核对的商品明细，未保存查验 PDF。")
-        pdf = element_to_pdf(page, settings, expected_items=expected_items)
+        pdf = element_to_pdf(page, settings, expected_items=expected_items, on_rows=on_rows)
     elif mode == "screenshot":
         target = page.locator(settings.get("print_selector") or settings["result_selector"])
         target.wait_for(state="visible")
@@ -702,8 +730,33 @@ def save_result_pdf(page, settings, save_as, *, expected_items=()):
         writer.write(pdf)
 
 
+def read_imported_fields(page, fields, timeout):
+    from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
+
+    try:
+        return page.wait_for_function(
+            """fields => {
+                const values = Object.fromEntries(Object.entries(fields).map(([name, selector]) => {
+                    const node = document.querySelector(selector);
+                    return [name, String(node?.value ?? node?.innerText ?? '').trim()];
+                }));
+                return Object.values(values).every(Boolean) ? values : false;
+            }""",
+            arg=fields, timeout=timeout,
+        ).json_value()
+    except PlaywrightTimeoutError as error:
+        missing = page.evaluate(
+            """fields => Object.entries(fields).filter(([, selector]) => {
+                const node = document.querySelector(selector);
+                return !String(node?.value ?? node?.innerText ?? '').trim();
+            }).map(([name]) => name)""", fields,
+        )
+        details = f'（{"、".join(missing)}）' if missing else ''
+        raise TimeoutError(f'上传接口已返回成功，但网页未在限时内回填发票字段{details}。') from error
+
+
 def run(browser, settings, sample, report, *, on_manual=None, on_captcha=None, save_as=None,
-        on_keep_open=None):
+        on_keep_open=None, on_progress=None, tab_context=None):
     """on_captcha(提示, 规则, 图片字节) 返回人工输入的验证码；返回 None 表示换一张。"""
     if save_as and settings.get("save_mode") == "screenshot" and not (
         settings.get("print_selector") or settings.get("result_selector")
@@ -716,7 +769,7 @@ def run(browser, settings, sample, report, *, on_manual=None, on_captcha=None, s
             raise ValueError(f"{step} 需要配置业务成功字段和预期值")
 
     # 不拦截、不改写任何请求，页面与手动打开时一致；程序只旁听接口响应
-    context = browser.new_context()
+    context = tab_context if tab_context is not None else browser.new_context()
     page_errors = []
     requests_log = []
     page = None
@@ -738,7 +791,11 @@ def run(browser, settings, sample, report, *, on_manual=None, on_captcha=None, s
                 and not response.ok and requests_log.append(
                     f"HTTP {response.status} {response.request.method} {urlsplit(response.url).path}"))
         page.set_default_timeout(settings.get("timeout_ms", 15000))
+        if on_progress:
+            on_progress("打开查验页", None)
         page.goto(settings["url"], wait_until="domcontentloaded")
+        if on_progress:
+            on_progress("正在上传", None)
         # 全程记录导入接口响应：有的页面选完文件就上传，点导入前响应可能已经返回
         import_settings = settings["import"]
         import_responses = []
@@ -788,34 +845,21 @@ def run(browser, settings, sample, report, *, on_manual=None, on_captcha=None, s
         report.append({"step": "import", "http_status": response.status, "response": body})
         fields = settings.get("page_fields", {})
         if fields:
-            # 接口返回后页面需要一点时间回填，等全部字段有值再读取
-            try:
-                page.wait_for_function(
-                    "(selectors) => selectors.every((s) => {"
-                    "  const n = document.querySelector(s);"
-                    "  return n && String(n.value ?? n.innerText ?? '').trim();"
-                    "})",
-                    arg=list(fields.values()),
-                    timeout=settings.get("fill_timeout_ms", 10000),
-                )
-            except Exception:
-                pass
-            # 回填由网站完成，这里只记录读到的值，读不到也继续
-            values = {}
-            for name, selector in fields.items():
-                node = page.locator(selector)
-                values[name] = node.first.evaluate(
-                    "(n) => (n.value ?? n.innerText ?? n.textContent ?? '').trim()"
-                ) if node.count() else None
+            if on_progress:
+                on_progress("等待发票回填", None)
+            values = read_imported_fields(page, fields, settings.get("fill_timeout_ms", 10000))
             report.append({"step": "page_fields", "values": values})
+        if on_progress:
+            on_progress("加载验证码", None)
         trigger = settings.get("captcha_trigger_selector", settings.get("test_code_selector"))
         if trigger and settings.get("test_code") is None:
             # 点击验证码输入框，触发页面加载验证码图片和提示
             page.locator(trigger).first.click()
         manual_timeout = None
+        captcha_callback = on_captcha and settings.get("captcha_image_selector")
         if settings.get("test_code") is not None:
             page.locator(settings["test_code_selector"]).fill(settings["test_code"])
-        elif on_captcha and settings.get("captcha_image_selector"):
+        elif captcha_callback:
             # 在自测窗口中显示验证码图片和提示，由人工看图输入
             refreshes = 0
             while True:
@@ -836,9 +880,30 @@ def run(browser, settings, sample, report, *, on_manual=None, on_captcha=None, s
             manual_timeout = settings.get("manual_timeout_ms", 180000)
             if manual_timeout <= 0:
                 raise ValueError("manual_timeout_ms 必须大于 0")
-        verification = click_and_check(
-            page, settings["verify"], endpoints["verify"], manual_timeout=manual_timeout, requests_log=requests_log
-        )
+        if on_progress:
+            on_progress("查验中", None)
+        while True:
+            try:
+                verification = click_and_check(
+                    page, settings["verify"], endpoints["verify"],
+                    manual_timeout=manual_timeout, requests_log=requests_log,
+                )
+                break
+            except CaptchaRejected as error:
+                if not captcha_callback or settings.get("test_code") is not None:
+                    raise
+                picture = page.locator(settings["captcha_image_selector"]).first
+                if (picture.get_attribute("src") or "") == src:
+                    refresh_captcha(page, settings, src)
+                while True:
+                    prompt, rule, image, src = read_captcha(page, settings)
+                    code = on_captcha(f"{error}。{prompt}", rule, image)
+                    if code:
+                        break
+                    refresh_captcha(page, settings, src)
+                page.locator(settings["test_code_selector"]).fill(code)
+                if on_progress:
+                    on_progress("查验中", None)
         report.append({"step": "verify", "http_status": verification.status})
         if settings.get("result_selector"):
             page.locator(settings["result_selector"]).wait_for(state="visible")
@@ -846,14 +911,22 @@ def run(browser, settings, sample, report, *, on_manual=None, on_captcha=None, s
         if save_as:
             expected_items = []
             if settings.get("save_mode", "element") == "element":
+                expected_items = expected_print_items(verification.json())
+                if on_progress:
+                    on_progress("核对商品明细", len(expected_items))
                 page.locator(print_area_selector(settings)).first.wait_for(state="visible")
                 loaded = wait_until_loaded(page, settings)
                 report.append({"step": "detail", "loaded": loaded})
-                expected_items = expected_print_items(verification.json())
                 report[-1]["expected_items"] = len(expected_items)
-            save_result_pdf(page, settings, save_as, expected_items=expected_items)
+            verified_count = None
+
+            def record_pdf_count(count):
+                nonlocal verified_count
+                verified_count = count
+
+            save_result_pdf(page, settings, save_as, expected_items=expected_items, on_rows=record_pdf_count)
             report.append({"step": "save", "path": str(save_as),
-                           "items_verified": len(expected_items) or None})
+                           "items_verified": verified_count})
     finally:
         if settings.get("keep_open") and page is not None and not page.is_closed():
             # 保留浏览器供人工操作，用户关闭页面窗口后再结束
@@ -869,7 +942,10 @@ def run(browser, settings, sample, report, *, on_manual=None, on_captcha=None, s
         if page_errors:
             report.append({"step": "page_errors", "errors": page_errors[:20]})
         try:
-            context.close()
+            if tab_context is None:
+                context.close()
+            elif page is not None:
+                page.close()
         except Exception:
             pass  # 用户可能已直接关闭整个浏览器
 

@@ -4,15 +4,13 @@ import queue
 import shutil
 import subprocess
 import sys
-import tempfile
 import threading
 import tkinter as tk
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 
-from invoice_browser_test import run
-
-from .invoice_upload import prepare_invoice
+from .invoice_batch import InvoiceResult, run_invoice
+from .invoice_batch_ui import build_batch_tab
 from .invoices import verification_name
 
 RULE_COLORS = {'红色': 'red', '蓝色': 'blue'}
@@ -47,11 +45,23 @@ def unique_pdf_path(directory, stem):
 
 def open_invoice_browser_test(parent):
     window = tk.Toplevel(parent)
-    window.title('发票查验自测')
+    window.title('发票查验')
     window.transient(parent)
     window.minsize(650, 420)
-    form = ttk.Frame(window, padding=20)
-    form.pack(fill='both', expand=True)
+    tabs = ttk.Notebook(window)
+    tabs.pack(fill='both', expand=True, padx=10, pady=10)
+    form = ttk.Frame(tabs, padding=12)
+    batch = ttk.Frame(tabs, padding=12)
+    tabs.add(form, text='单张查验')
+    tabs.add(batch, text='批量查验')
+    running = False
+
+    def busy(value=None):
+        nonlocal running
+        if value is not None:
+            running = value
+            window.protocol('WM_DELETE_WINDOW', window.bell if running else window.destroy)
+        return running
     form.columnconfigure(1, weight=1)
     form.rowconfigure(6, weight=1)
     sample_path = tk.StringVar(master=window)
@@ -85,6 +95,11 @@ def open_invoice_browser_test(parent):
             save_dir.set(selected)
 
     config_file = config_path()
+
+    def load_settings():
+        return json.loads(ensure_config(config_file).read_text(encoding='utf-8-sig'))
+
+    build_batch_tab(batch, window, load_settings, busy)
 
     def edit_config():
         try:
@@ -134,6 +149,7 @@ def open_invoice_browser_test(parent):
 
     def worker(config, sample, target):
         report = {'passed': False, 'steps': []}
+        result = InvoiceResult(sample)
         try:
             from playwright.sync_api import sync_playwright
 
@@ -152,20 +168,25 @@ def open_invoice_browser_test(parent):
                     raise RuntimeError('已取消')
                 return value
 
-            with tempfile.TemporaryDirectory(prefix='invoice-upload-') as directory:
-                prepared = prepare_invoice(sample, Path(directory))
-                completed.put(('running',))
-                with sync_playwright() as playwright:
-                    browser = playwright.chromium.launch(channel='msedge', headless=False)
-                    try:
-                        run(browser, settings, prepared, report['steps'],
-                            on_manual=lambda: completed.put(None), on_captcha=on_captcha, save_as=target,
-                            on_keep_open=lambda error: completed.put(('keep_open', error)))
-                    finally:
-                        browser.close()
+            completed.put(('running',))
+            with sync_playwright() as playwright:
+                browser = playwright.chromium.launch(channel='msedge', headless=False)
+                try:
+                    report['steps'] = run_invoice(
+                        browser, settings, result, target, on_captcha, lambda _result: None,
+                        on_manual=lambda: completed.put(None),
+                        on_keep_open=lambda error: completed.put(('keep_open', error)),
+                    )
+                finally:
+                    browser.close()
+            result.finish()
             report['passed'] = True
         except Exception as error:
             report['error'] = str(error)
+            result.status, result.reason = '失败', str(error)
+        report['商品核对'] = {'接口条数': result.interface_count,
+                          '查验 PDF 条数': result.pdf_count, '状态': result.status,
+                          '原因': result.reason}
         completed.put(report)
 
     def show_captcha(prompt, rule, image):
@@ -219,20 +240,19 @@ def open_invoice_browser_test(parent):
         report_view.delete('1.0', 'end')
         report_view.insert('1.0', json.dumps(report, ensure_ascii=False, indent=2))
         report_view.configure(state='disabled')
-        saved = next((step for step in report['steps'] if step['step'] == 'save'), {})
-        verified = saved.get('items_verified')
         if not report['passed']:
-            status.set('自测失败')
-        elif verified:
-            status.set(f'查验 PDF 已保存，{verified} 条商品明细全部通过核对')
-        elif saved:
-            status.set('查验 PDF 已保存，商品明细未核对')
+            status.set('查验失败')
         else:
-            status.set('自测通过')
+            counts = report['商品核对']
+            numbers = [str(counts[key]) if counts[key] is not None else '—'
+                       for key in ('接口条数', '查验 PDF 条数')]
+            status.set(f"已保存 · {counts['状态']} · 接口 / PDF：{' / '.join(numbers)}")
         start_button.configure(state='normal')
-        window.protocol('WM_DELETE_WINDOW', window.destroy)
+        busy(False)
 
     def start():
+        if busy():
+            return
         directory = save_dir.get().strip()
         if not directory:
             messagebox.showinfo('发票查验自测', '请选择保存目录。', parent=window)
@@ -256,11 +276,11 @@ def open_invoice_browser_test(parent):
             answers.get_nowait()
         start_button.configure(state='disabled')
         status.set('正在准备源发票…')
-        window.protocol('WM_DELETE_WINDOW', window.bell)
+        busy(True)
         threading.Thread(target=worker, args=(config_file, Path(sample_path.get()), target),
                          daemon=True).start()
         window.after(150, show_report)
 
-    start_button = ttk.Button(form, text='运行自测', style='Primary.TButton', command=start)
+    start_button = ttk.Button(form, text='开始查验', style='Primary.TButton', command=start)
     start_button.grid(row=4, column=0, sticky='w', pady=6)
     ttk.Label(form, textvariable=status).grid(row=4, column=1, columnspan=2, sticky='w', padx=10)

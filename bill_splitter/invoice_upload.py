@@ -17,12 +17,14 @@ def prepare_invoice(source, temporary_directory, *, limit=UPLOAD_LIMIT):
         writer = PdfWriter(clone_from=stream)
         for page in writer.pages:
             page.compress_content_streams()
-        writer.compress_identical_objects()
-        with BytesIO() as output:
-            writer.write(output)
-            if output.tell() < limit:
-                target.write_bytes(output.getbuffer())
-                return target
+        # A second pass can merge images whose separate, identical masks were merged in the first pass.
+        for _ in range(2):
+            writer.compress_identical_objects()
+            with BytesIO() as output:
+                writer.write(output)
+                if output.tell() < limit:
+                    target.write_bytes(output.getbuffer())
+                    return target
 
         # Leave masks and transparency alone, and keep line art lossless.
         images = {}
