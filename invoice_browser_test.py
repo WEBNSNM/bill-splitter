@@ -230,8 +230,8 @@ def print_to_pdf(page, settings):
 
 
 # 把发票详情区域复制到页面最外层单独打印：保留原有 class 和 data-v 属性以沿用页面样式，
-# canvas（二维码）转成图片，打印时隐藏其他内容和「打印」按钮，返回区域的像素尺寸。
-ISOLATE_ELEMENT = """([selector, hide, padding]) => {
+# canvas（二维码）转成图片，打印时隐藏其他内容和「打印」按钮。
+ISOLATE_ELEMENT = r"""async ([selector, hide, timeout, expected]) => {
   const source = document.querySelector(selector);
   if (!source) throw new Error('找不到发票详情区域 ' + selector);
   document.getElementById('__invoice_print_root')?.remove();
@@ -250,7 +250,121 @@ ISOLATE_ELEMENT = """([selector, hide, padding]) => {
     for (const attr of node.attributes) if (attr.name === 'class' || attr.name.startsWith('data-v')) shell.setAttribute(attr.name, attr.value);
     holder.appendChild(shell); holder = shell;
   }
-  const clone = source.cloneNode(true);
+  const detailSelector = '.t-table__content';
+  const sections = [...source.querySelectorAll(detailSelector)];
+  const isComplete = () => {
+    if (!expected.length) return false;
+    const names = [...source.querySelectorAll('.t-table__content tbody tr td:first-child')]
+      .map(cell => cell.textContent.normalize('NFKC').replace(/\s+/g, ''))
+      .filter(Boolean);
+    return names.length === expected.length && names.every((name, index) => name === expected[index]);
+  };
+  let complete = isComplete();
+  let clone;
+  const expandable = sections.filter(node => node.style.getPropertyValue('height'));
+  if (expected.length && !complete && expandable.length) {
+    const heights = expandable.map(node => [
+      node, node.style.getPropertyValue('height'), node.style.getPropertyPriority('height'),
+    ]);
+    try {
+      for (const [node] of heights) node.style.removeProperty('height');
+      const deadline = performance.now() + Math.min(timeout, 2000);
+      do {
+        await new Promise(resolve => setTimeout(resolve, 50));
+        complete = isComplete();
+      } while (!complete && performance.now() < deadline);
+      if (complete) clone = source.cloneNode(true);
+    } finally {
+      for (const [node, height, priority] of heights) {
+        node.style.setProperty('height', height, priority);
+      }
+    }
+  }
+  clone ??= source.cloneNode(true);
+  const copies = clone.querySelectorAll(detailSelector);
+  const afterScroll = () => new Promise(resolve =>
+    requestAnimationFrame(() => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+  const scrollSections = complete ? [] : [...source.querySelectorAll(detailSelector)];
+  for (const [index, content] of scrollSections.entries()) {
+    const body = content.querySelector('table > tbody');
+    if (!body || content.scrollHeight <= content.clientHeight + 1) continue;
+    // A normal table already occupies the full scroll area. A virtual table
+    // renders a shorter window and reserves the remaining space separately.
+    if (body.closest('table').getBoundingClientRect().height >= content.scrollHeight - 2) continue;
+    const previousTop = content.scrollTop;
+    const initialRowCount = body.rows.length;
+    const rows = [];
+    const rowKeys = [];
+    const scrollTo = async (top) => {
+      top = Math.max(0, Math.min(top, content.scrollHeight - content.clientHeight));
+      if (Math.abs(top - content.scrollTop) < 1) return;
+      await new Promise((resolve, reject) => {
+        const observer = new MutationObserver(() => {
+          clearTimeout(timer);
+          observer.disconnect();
+          resolve();
+        });
+        observer.observe(content, {subtree: true, childList: true, characterData: true,
+          attributes: true, attributeFilter: ['data-index', 'data-rowindex', 'data-row-key', 'data-rowkey']});
+        const timer = setTimeout(() => {
+          observer.disconnect();
+          reject(new Error('滚动后商品明细未更新，无法确认打印内容完整。'));
+        }, timeout);
+        content.scrollTop = top;
+      });
+      await afterScroll();
+    };
+    try {
+      await scrollTo(0);
+      const step = Math.max(1, Math.floor(content.clientHeight / 2));
+      while (true) {
+        const visible = [...content.querySelectorAll('table > tbody > tr')]
+          .filter(row => row.cells.length && row.textContent.trim());
+        const keys = visible.map(row => row.getAttribute('data-index')
+          ?? row.getAttribute('data-rowindex') ?? row.getAttribute('data-row-key')
+          ?? row.getAttribute('data-rowkey') ?? row.textContent);
+        let overlap = Math.min(rowKeys.length, keys.length);
+        while (overlap && !keys.slice(0, overlap).every(
+          (key, offset) => key === rowKeys[rowKeys.length - overlap + offset])) overlap--;
+        if (rows.length && visible.length && !overlap) {
+          throw new Error('商品明细滚动时缺少重叠行，无法确认打印内容完整。');
+        }
+        for (let offset = overlap; offset < visible.length; offset++) {
+          const row = visible[offset].cloneNode(true);
+          for (const property of ['position', 'top', 'transform', 'translate']) {
+            row.style.removeProperty(property);
+          }
+          rows.push(row);
+          rowKeys.push(keys[offset]);
+        }
+        const top = content.scrollTop;
+        if (top >= content.scrollHeight - content.clientHeight - 1) break;
+        // Avoid a tiny final step that can leave the same virtual rows mounted.
+        const end = content.scrollHeight - content.clientHeight;
+        await scrollTo(end - top <= step * 1.5 ? end : top + step);
+      }
+    } finally {
+      await scrollTo(previousTop).catch(() => {});
+    }
+    const copy = copies[index];
+    const table = copy.querySelector('table');
+    if (rows.length <= initialRowCount) continue;
+    const copiedBody = table.tBodies[0];
+    copiedBody.replaceChildren(...rows);
+    // 虚拟表格的占位元素和偏移只用于网页滚动，打印时保留原表和列宽。
+    copy.replaceChildren(table);
+    for (const node of [copy, table, copiedBody]) {
+      for (const property of ['position', 'inset', 'top', 'transform', 'translate',
+                              'height', 'min-height', 'max-height']) {
+        node.style.removeProperty(property);
+      }
+      node.style.setProperty('position', 'static', 'important');
+      node.style.setProperty('transform', 'none', 'important');
+      node.style.setProperty('height', 'auto', 'important');
+      node.style.setProperty('min-height', '0', 'important');
+      node.style.setProperty('max-height', 'none', 'important');
+    }
+  }
   // canvas 转成图片；页面上隐藏的 canvas（如二维码已另有 img 显示）直接去掉，避免重复
   const canvases = source.querySelectorAll('canvas');
   clone.querySelectorAll('canvas').forEach((canvas, index) => {
@@ -266,18 +380,90 @@ ISOLATE_ELEMENT = """([selector, hide, padding]) => {
   holder.appendChild(clone);
   const width = source.getBoundingClientRect().width || source.scrollWidth;
   Object.assign(wrapper.style, {position: 'absolute', left: '0', top: '0', boxSizing: 'content-box',
-    width: Math.ceil(width) + 'px', padding: padding + 'px', background: '#fff'});
+    width: Math.ceil(width) + 'px', background: '#fff'});
   const style = document.createElement('style');
   style.id = '__invoice_print_style';
   style.textContent = '@media print { html, body { margin: 0 !important; padding: 0 !important; height: auto !important;'
     + ' overflow: visible !important; background: #fff !important; }'
     + ' body > *:not(#__invoice_print_root) { display: none !important; }'
+    + ' #__invoice_print_root { position: static !important; margin: 0 !important; max-width: none !important; }'
+    + ' #__invoice_print_root tr { break-inside: avoid; }'
     + ' #__invoice_print_root, #__invoice_print_root * { visibility: visible !important; } }'
     + ' @media screen { #__invoice_print_root { left: -100000px !important; } }'
     + ' #__invoice_print_root ::-webkit-scrollbar { display: none !important; }';
   document.head.appendChild(style);
   document.body.appendChild(wrapper);
-  // 展开内部的滚动区（如明细表固定 260px 高），让全部明细都打印出来
+}"""
+
+
+FIT_PRINT_ELEMENT = """async (availableWidth) => {
+  const wrapper = document.getElementById('__invoice_print_root');
+  await document.fonts.ready;
+  await Promise.all([...wrapper.querySelectorAll('img')].map((image) => image.decode().catch(() => {})));
+  const mainTable = '[table-id="invoice-table-main"]';
+  const style = document.getElementById('__invoice_print_style');
+  style.textContent += `
+    @media print {
+      #__invoice_print_root .invoice-info-header__title > span {
+        border-bottom-color: transparent !important;
+      }
+      #__invoice_print_root .invoice-info-header__title > span::after {
+        content: "" !important;
+        position: absolute !important;
+        inset: auto 0 -4px !important;
+        height: 2px !important;
+        box-sizing: content-box !important;
+        border-block: 1px solid #a15f3b !important;
+        background: none !important;
+      }
+      #__invoice_print_root ${mainTable},
+      #__invoice_print_root ${mainTable} .t-table__content {
+        display: block !important;
+        position: static !important;
+        height: auto !important;
+        min-height: 0 !important;
+        max-height: none !important;
+        overflow: visible !important;
+        contain: none !important;
+      }
+      #__invoice_print_root ${mainTable} table,
+      #__invoice_print_root ${mainTable} thead,
+      #__invoice_print_root ${mainTable} tbody,
+      #__invoice_print_root ${mainTable} th {
+        position: static !important;
+        transform: none !important;
+        height: auto !important;
+        max-height: none !important;
+      }
+      #__invoice_print_root .t-table__content tbody {
+        display: table-row-group !important;
+        visibility: visible !important;
+        content-visibility: visible !important;
+      }
+      #__invoice_print_root ${mainTable} .t-table__resize-line {
+        display: none !important;
+      }
+    }
+  `;
+  for (const table of wrapper.querySelectorAll(mainTable)) {
+    for (let node = table.parentElement; node !== wrapper; node = node.parentElement) {
+      const computed = getComputedStyle(node);
+      if (/flex|grid|flow-root/.test(computed.display)) {
+        node.style.setProperty('display', 'block', 'important');
+      }
+      for (const [property, value] of Object.entries({
+        height: 'auto', 'min-height': '0', 'max-height': 'none',
+        overflow: 'visible', contain: 'none', 'content-visibility': 'visible',
+      })) node.style.setProperty(property, value, 'important');
+    }
+  }
+  // 明细表可能在打印样式中才有固定高度，直接展开打印副本。
+  for (const node of wrapper.querySelectorAll('.t-table__content')) {
+    node.style.setProperty('height', 'auto', 'important');
+    node.style.setProperty('max-height', 'none', 'important');
+    node.style.setProperty('overflow', 'visible', 'important');
+  }
+  // 在打印样式下展开其他滚动容器，再按可打印宽度缩放。
   for (let round = 0; round < 3; round++) {
     let changed = false;
     for (const node of [wrapper, ...wrapper.querySelectorAll('*')]) {
@@ -293,7 +479,11 @@ ISOLATE_ELEMENT = """([selector, hide, padding]) => {
     if (!changed) break;
   }
   const box = wrapper.getBoundingClientRect();
-  return [Math.ceil(Math.max(box.width, wrapper.scrollWidth)), Math.ceil(Math.max(box.height, wrapper.scrollHeight))];
+  let width = Math.max(box.width, wrapper.scrollWidth);
+  for (const node of wrapper.querySelectorAll('*')) {
+    width = Math.max(width, node.getBoundingClientRect().right - box.left);
+  }
+  wrapper.style.setProperty('zoom', Math.min(1, availableWidth / (width + 4)), 'important');
 }"""
 
 
@@ -310,23 +500,178 @@ def wait_until_loaded(page, settings):
         return False
 
 
-def element_to_pdf(page, settings):
-    """把发票详情区域按原样式输出为单页 PDF，保留文字层，不经过页面的打印按钮。"""
-    selector = settings.get("print_area_selector", "#invoice-elm")
+def normalize_print_text(value):
+    import unicodedata
+
+    return "".join(unicodedata.normalize("NFKC", value).split())
+
+
+def print_area_selector(settings):
+    selector = settings.get("print_area_selector", "#invoice-elm.invoice-container")
+    return "#invoice-elm.invoice-container" if selector == "#invoice-elm" else selector
+
+
+def expected_print_items(payload):
+    data = payload
+    for key in ("Response", "Data", "DzfpFpxxVO", "MxzbList"):
+        data = data.get(key) if isinstance(data, dict) else None
+    if not isinstance(data, list) or not data:
+        raise RuntimeError("查验接口未返回可核对的商品明细，未保存查验 PDF。")
+    names = []
+    for index, row in enumerate(data, 1):
+        name = row.get("Hwhyslwfwmc") if isinstance(row, dict) else None
+        if not isinstance(name, str) or not normalize_print_text(name):
+            raise RuntimeError(f"查验接口第 {index} 条商品缺少有效名称，未保存查验 PDF。")
+        names.append(name)
+    return names
+
+
+def verify_pdf_items(pdf, expected_rows):
+    from collections import defaultdict
+    from io import BytesIO
+
+    from pypdf import PdfReader
+
+    reader = PdfReader(BytesIO(pdf))
+    root = reader.trailer["/Root"].get("/StructTreeRoot")
+
+    def children(node):
+        entries = node.get("/K", [])
+        if hasattr(entries, "get_object"):
+            entries = entries.get_object()
+        return entries if isinstance(entries, list) else [entries]
+
+    def descendants(node, role):
+        for child in children(node):
+            child = child.get_object() if hasattr(child, "get_object") else child
+            if isinstance(child, dict):
+                if child.get("/S") == role:
+                    yield child
+                else:
+                    yield from descendants(child, role)
+
+    tables = list(descendants(root.get_object(), "/Table")) if root else []
+    if len(tables) != 1:
+        raise RuntimeError("PDF 明细校验失败：无法唯一识别商品表，未保存文件。")
+    rows = []
+    for row in descendants(tables[0], "/TR"):
+        cells = list(descendants(row, "/TD"))
+        if cells:
+            rows.append(cells)
+    if len(rows) != len(expected_rows):
+        raise RuntimeError(
+            f"PDF 明细校验失败：应有 {len(expected_rows)} 条商品，实际输出 {len(rows)} 条，未保存文件。"
+        )
+
+    fragments = defaultdict(list)
+    for sheet in reader.pages:
+        page_id = sheet.indirect_reference.idnum
+        marks = []
+
+        def visit_operator(operator, operands, *_):
+            if operator == b"BDC":
+                properties = operands[1]
+                marks.append(properties.get("/MCID") if isinstance(properties, dict) else None)
+            elif operator == b"BMC":
+                marks.append(None)
+            elif operator == b"EMC" and marks:
+                marks.pop()
+
+        def visit_text(value, *_):
+            if value.strip() and marks and marks[-1] is not None:
+                fragments[page_id, marks[-1]].append(value)
+
+        sheet.extract_text(visitor_operand_before=visit_operator, visitor_text=visit_text)
+
+    def cell_text(node, page=None):
+        page = node.get("/Pg", page)
+        if "/MCID" in node and page is not None:
+            yield from fragments.get((page.idnum, node["/MCID"]), ())
+        for child in children(node):
+            child = child.get_object() if hasattr(child, "get_object") else child
+            if isinstance(child, int) and page is not None:
+                yield from fragments.get((page.idnum, child), ())
+            elif isinstance(child, dict):
+                yield from cell_text(child, page)
+
+    for index, (cells, expected) in enumerate(zip(rows, expected_rows), 1):
+        if len(cells) != len(expected):
+            raise RuntimeError(f"PDF 明细校验失败：第 {index} 条商品列数不一致，未保存文件。")
+        for column, (cell, value) in enumerate(zip(cells, expected), 1):
+            if normalize_print_text("".join(cell_text(cell))) != value:
+                raise RuntimeError(f"PDF 明细校验失败：第 {index} 条商品第 {column} 列内容不一致，未保存文件。")
+
+
+def element_to_pdf(page, settings, *, expected_items=()):
+    """将展开的发票详情按 A4 纵向分页，保留文字层。"""
+    from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
+
+    selector = print_area_selector(settings)
     page.locator(selector).first.wait_for(state="visible")
+    try:
+        page.wait_for_function(
+            """selector => {
+                const details = document.querySelector(selector);
+                const sections = [...details.querySelectorAll('.t-table__content')];
+                return !sections.length || sections.some(section =>
+                    [...section.querySelectorAll('tbody tr')].some(row =>
+                        row.cells.length > 1 && row.textContent.trim()
+                    ));
+            }""",
+            arg=selector, timeout=settings.get("load_timeout_ms", 30000),
+        )
+    except PlaywrightTimeoutError:
+        raise RuntimeError("商品明细尚未加载，未生成查验 PDF。") from None
     hide = settings.get("print_hide_selector", "#print-btn, .print-btn")
-    width, height = page.evaluate(ISOLATE_ELEMENT, [selector, hide, settings.get("print_padding_px", 24)])
-    page.wait_for_timeout(300)   # 等复制出的图片解码
+    paper_width = 210 / 25.4
+    paper_height = 297 / 25.4
+    margin = settings.get("print_padding_px", 40) / 96
+    expected = [normalize_print_text(name) for name in expected_items]
     session = page.context.new_cdp_session(page)
     try:
+        page.evaluate(ISOLATE_ELEMENT, [selector, hide, settings.get("load_timeout_ms", 30000), expected])
         # 明确使用打印样式，避免页面被设置为屏幕媒体时把整页都打印出来
         session.send("Emulation.setEmulatedMedia", {"media": "print"})
+        page.evaluate(FIT_PRINT_ELEMENT, (paper_width - 2 * margin) * 96)
+        if expected_items:
+            rows = page.locator("#__invoice_print_root .t-table__content table").evaluate_all("""tables => {
+                if (tables.length !== 1) return null;
+                const table = tables[0];
+                table.setAttribute('role', 'table');
+                for (const row of table.rows) {
+                    row.setAttribute('role', 'row');
+                    for (const cell of row.cells) {
+                        cell.setAttribute('role', cell.tagName === 'TH' ? 'columnheader' : 'cell');
+                        // Chromium drops empty cells from PDF tags unless they have printed content.
+                        if (cell.tagName === 'TD' && !cell.textContent.trim()) {
+                            const space = document.createElement('span');
+                            space.textContent = '\u00a0';
+                            space.style.fontSize = '1px';
+                            cell.append(space);
+                        }
+                    }
+                }
+                return [...table.tBodies].flatMap(body => [...body.rows]).map(row =>
+                    [...row.cells].map(cell => cell.textContent));
+            }""")
+            if rows is None:
+                raise RuntimeError("无法唯一识别打印副本的商品表，未保存查验 PDF。")
+            expected_rows = [[normalize_print_text(cell) for cell in row] for row in rows]
+            actual = [row[0] if row else "" for row in expected_rows]
+            if actual != expected:
+                first = next((i for i, (a, b) in enumerate(zip(actual, expected), 1)
+                              if a != b), min(len(actual), len(expected)) + 1)
+                raise RuntimeError(
+                    f"打印副本商品与查验结果不一致：接口 {len(expected)} 条，"
+                    f"打印副本 {len(actual)} 条，第 {first} 条起有差异。"
+                )
         result = session.send("Page.printToPDF", {
             "printBackground": True,
-            "paperWidth": (width + 2) / 96,
-            "paperHeight": (height + 2) / 96,
-            "marginTop": 0, "marginBottom": 0, "marginLeft": 0, "marginRight": 0,
-            "pageRanges": "1",
+            "generateTaggedPDF": bool(expected_items),
+            "paperWidth": paper_width,
+            "paperHeight": paper_height,
+            "marginTop": margin, "marginBottom": margin,
+            "marginLeft": margin, "marginRight": margin,
         })
     finally:
         try:
@@ -335,13 +680,18 @@ def element_to_pdf(page, settings):
             session.detach()
         page.evaluate("() => { document.getElementById('__invoice_print_root')?.remove();"
                       " document.getElementById('__invoice_print_style')?.remove(); }")
-    return base64.b64decode(result["data"])
+    pdf = base64.b64decode(result["data"])
+    if expected_items:
+        verify_pdf_items(pdf, expected_rows)
+    return pdf
 
 
-def save_result_pdf(page, settings, save_as):
+def save_result_pdf(page, settings, save_as, *, expected_items=()):
     mode = settings.get("save_mode", "element")
     if mode == "element":
-        pdf = element_to_pdf(page, settings)
+        if not expected_items:
+            raise RuntimeError("未取得可核对的商品明细，未保存查验 PDF。")
+        pdf = element_to_pdf(page, settings, expected_items=expected_items)
     elif mode == "screenshot":
         target = page.locator(settings.get("print_selector") or settings["result_selector"])
         target.wait_for(state="visible")
@@ -486,19 +836,24 @@ def run(browser, settings, sample, report, *, on_manual=None, on_captcha=None, s
             manual_timeout = settings.get("manual_timeout_ms", 180000)
             if manual_timeout <= 0:
                 raise ValueError("manual_timeout_ms 必须大于 0")
-        report.append({"step": "verify", "http_status": click_and_check(
+        verification = click_and_check(
             page, settings["verify"], endpoints["verify"], manual_timeout=manual_timeout, requests_log=requests_log
-        ).status})
+        )
+        report.append({"step": "verify", "http_status": verification.status})
         if settings.get("result_selector"):
             page.locator(settings["result_selector"]).wait_for(state="visible")
             report.append({"step": "result", "visible": True})
         if save_as:
+            expected_items = []
             if settings.get("save_mode", "element") == "element":
-                page.locator(settings.get("print_area_selector", "#invoice-elm")).first.wait_for(state="visible")
+                page.locator(print_area_selector(settings)).first.wait_for(state="visible")
                 loaded = wait_until_loaded(page, settings)
                 report.append({"step": "detail", "loaded": loaded})
-            save_result_pdf(page, settings, save_as)
-            report.append({"step": "save", "path": str(save_as)})
+                expected_items = expected_print_items(verification.json())
+                report[-1]["expected_items"] = len(expected_items)
+            save_result_pdf(page, settings, save_as, expected_items=expected_items)
+            report.append({"step": "save", "path": str(save_as),
+                           "items_verified": len(expected_items) or None})
     finally:
         if settings.get("keep_open") and page is not None and not page.is_closed():
             # 保留浏览器供人工操作，用户关闭页面窗口后再结束

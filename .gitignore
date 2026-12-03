@@ -9,4 +9,6 @@ dist/
 *.spec
 /tests/*
 !/tests/test_product_mappings.py
+!/tests/test_invoice_upload.py
+!/tests/test_invoice_print.py
 /tools/*

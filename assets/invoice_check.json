@@ -25,7 +25,7 @@
     "success_value": "经查验，发票信息一致"
   },
   "save_mode": "element",
-  "print_area_selector": "#invoice-elm",
+  "print_area_selector": "#invoice-elm.invoice-container",
   "loading_selector": ".t-loading",
   "print_button": "打印",
   "print_button_selector": ".print-btn.t-button.t-button--variant-base.t-button--theme-primary.t-size-l",

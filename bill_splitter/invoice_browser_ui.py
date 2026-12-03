@@ -4,6 +4,7 @@ import queue
 import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import tkinter as tk
 from pathlib import Path
@@ -11,6 +12,7 @@ from tkinter import filedialog, messagebox, ttk
 
 from invoice_browser_test import run
 
+from .invoice_upload import prepare_invoice
 from .invoices import verification_name
 
 RULE_COLORS = {'红色': 'red', '蓝色': 'blue'}
@@ -150,14 +152,17 @@ def open_invoice_browser_test(parent):
                     raise RuntimeError('已取消')
                 return value
 
-            with sync_playwright() as playwright:
-                browser = playwright.chromium.launch(channel='msedge', headless=False)
-                try:
-                    run(browser, settings, sample, report['steps'],
-                        on_manual=lambda: completed.put(None), on_captcha=on_captcha, save_as=target,
-                        on_keep_open=lambda error: completed.put(('keep_open', error)))
-                finally:
-                    browser.close()
+            with tempfile.TemporaryDirectory(prefix='invoice-upload-') as directory:
+                prepared = prepare_invoice(sample, Path(directory))
+                completed.put(('running',))
+                with sync_playwright() as playwright:
+                    browser = playwright.chromium.launch(channel='msedge', headless=False)
+                    try:
+                        run(browser, settings, prepared, report['steps'],
+                            on_manual=lambda: completed.put(None), on_captcha=on_captcha, save_as=target,
+                            on_keep_open=lambda error: completed.put(('keep_open', error)))
+                    finally:
+                        browser.close()
             report['passed'] = True
         except Exception as error:
             report['error'] = str(error)
@@ -190,6 +195,10 @@ def open_invoice_browser_test(parent):
             status.set('请在 Edge 中输入验证码并点击查验')
             window.after(150, show_report)
             return
+        if report == ('running',):
+            status.set('正在 Edge 中运行自测…')
+            window.after(150, show_report)
+            return
         if isinstance(report, tuple) and report[0] == 'keep_open':
             captcha_frame.grid_remove()
             error = report[1]
@@ -210,32 +219,43 @@ def open_invoice_browser_test(parent):
         report_view.delete('1.0', 'end')
         report_view.insert('1.0', json.dumps(report, ensure_ascii=False, indent=2))
         report_view.configure(state='disabled')
-        status.set('自测通过' if report['passed'] else '自测失败')
+        saved = next((step for step in report['steps'] if step['step'] == 'save'), {})
+        verified = saved.get('items_verified')
+        if not report['passed']:
+            status.set('自测失败')
+        elif verified:
+            status.set(f'查验 PDF 已保存，{verified} 条商品明细全部通过核对')
+        elif saved:
+            status.set('查验 PDF 已保存，商品明细未核对')
+        else:
+            status.set('自测通过')
         start_button.configure(state='normal')
         window.protocol('WM_DELETE_WINDOW', window.destroy)
 
     def start():
+        directory = save_dir.get().strip()
+        if not directory:
+            messagebox.showinfo('发票查验自测', '请选择保存目录。', parent=window)
+            return
+        if not Path(directory).is_dir():
+            messagebox.showinfo('发票查验自测', '保存目录不存在。', parent=window)
+            return
         if not sample_path.get():
             messagebox.showinfo('发票查验自测', '请选择源发票 PDF。', parent=window)
+            return
+        if not save_name.get():
+            messagebox.showinfo('发票查验自测', '源发票未读取到备注和金额，无法另存。', parent=window)
             return
         try:
             ensure_config(config_file)
         except OSError as error:
             messagebox.showerror('发票查验自测', f'无法创建配置文件：{error}', parent=window)
             return
-        target = None
-        if save_dir.get():
-            if not save_name.get():
-                messagebox.showinfo('发票查验自测', '源发票未读取到备注和金额，无法另存。', parent=window)
-                return
-            if not Path(save_dir.get()).is_dir():
-                messagebox.showinfo('发票查验自测', '保存目录不存在。', parent=window)
-                return
-            target = unique_pdf_path(save_dir.get(), save_name.get())
+        target = unique_pdf_path(directory, save_name.get())
         while not answers.empty():
             answers.get_nowait()
         start_button.configure(state='disabled')
-        status.set('正在 Edge 中运行自测…')
+        status.set('正在准备源发票…')
         window.protocol('WM_DELETE_WINDOW', window.bell)
         threading.Thread(target=worker, args=(config_file, Path(sample_path.get()), target),
                          daemon=True).start()
