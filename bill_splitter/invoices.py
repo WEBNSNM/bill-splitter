@@ -10,9 +10,27 @@ from pypdf import PdfReader
 from .invoice_ocr import read_invoice_images
 
 VERIFICATION_HEADER = re.compile(r'当\s*日\s*查\s*验\s*次\s*数|查\s*验\s*时\s*间')
+SMALL_AMOUNT = re.compile(
+    r'[（(]\s*小\s*写\s*[）)]\s*(?P<leading_minus>[-−－])?\s*[¥￥]?\s*'
+    r'(?P<minus>[-−－])?\s*(?P<number>(?:\d{1,3}(?:,\d{3})+|\d+)(?:[.．·]\d{1,2})?)'
+    r'(?=\s|$)'
+)
+REMARK_LABEL = re.compile(r'备\s*注\s*[:：]?')
+VERTICAL_REMARK_LABEL = re.compile(r'(?m)^[^\S\n]*备[^\S\n]+|^[^\S\n]*注[^\S\n]*(?=$)')
+
+
+def _amount_value(match):
+    number = match['number'].replace(',', '').replace('．', '.').replace('·', '.')
+    sign = '-' if match['leading_minus'] or match['minus'] else ''
+    return Decimal(sign + number)
 
 
 def _name_from_fields(note, amount):
+    segments = (segment.strip() for segment in re.split(r'[;；\n]', note))
+    schools = {segment for segment in segments if segment.startswith('成都市')}
+    if len(schools) > 1:
+        raise ValueError('备注中有多个学校相关条目，请核对')
+    note = next(iter(schools)) if schools else ''.join(line.strip() for line in note.splitlines())
     note = re.sub(r'[<>:"/\\|?*\x00-\x1f]', '_', note).strip(' .')
     if not note:
         raise ValueError('备注为空')
@@ -20,16 +38,18 @@ def _name_from_fields(note, amount):
 
 
 def _name_from_text(text):
-    match = re.search(r'[（(]\s*小\s*写\s*[）)]\s*[¥￥]?\s*(-?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d{1,2})?)(?=\s|$)', text)
+    match = SMALL_AMOUNT.search(text)
     if not match:
         raise ValueError('找不到小写金额')
     area = re.split(r'开\s*票\s*人', text[match.end():], maxsplit=1)
-    if len(area) != 2 or not re.search(r'备\s*注', area[0]):
+    if len(area) != 2:
         raise ValueError('无法确定备注栏')
-    note = re.sub(r'备\s*注\s*[:：]?', '', area[0], count=1)
-    note = ''.join(line.strip() for line in note.splitlines())
-    amount = Decimal(match[1].replace(',', ''))
-    return _name_from_fields(note, amount)
+    note, count = REMARK_LABEL.subn('', area[0], count=1)
+    if not count:
+        note, count = VERTICAL_REMARK_LABEL.subn('', area[0])
+        if count != 2:
+            raise ValueError('无法确定备注栏')
+    return _name_from_fields(note, _amount_value(match))
 
 
 def _normalize_radicals(text):
@@ -67,7 +87,7 @@ def _name_from_images(pdf):
         for page in pages for line in page.splitlines()
     ]
     text = '\n'.join(lines)
-    amount = re.search(r'[（(]小写[）)][¥￥]?(-?\d+(?:,\d{3})*[.．·]\d{2})$', text, re.M)
+    amount = SMALL_AMOUNT.search(text)
     if not amount:
         raise ValueError('图片中未识别到小写金额')
     area = re.split(r'^开票人', text[amount.end():], maxsplit=1, flags=re.M)
@@ -76,9 +96,8 @@ def _name_from_images(pdf):
     note = re.search(r'^(?:备注|注)[:：]?([^\n]*)(?:\n(.*))?$', area[0].strip(), re.M | re.S)
     if not note:
         raise ValueError('图片中未识别到备注栏')
-    remark = note[1] + (note[2] or '').replace('\n', '')
-    value = Decimal(amount[1].replace(',', '').replace('．', '.').replace('·', '.'))
-    return _name_from_fields(remark, value)
+    remark = '\n'.join((note[1], note[2] or ''))
+    return _name_from_fields(remark, _amount_value(amount))
 
 
 def _invoice_details(pdf):
