@@ -8,7 +8,9 @@ from tkinter import filedialog, messagebox, ttk
 
 from PIL import Image, ImageTk
 
-from .invoice_batch import InvoiceResult, create_batch_directory, run_batch, write_batch_report
+from .invoice_batch import (
+    InvoiceResult, create_batch_directory, find_verified_invoices, run_batch, write_batch_report,
+)
 
 
 def build_batch_tab(form, window, load_settings, busy):
@@ -20,9 +22,11 @@ def build_batch_tab(form, window, load_settings, busy):
     selected_reason = tk.StringVar(master=form)
     stop = threading.Event()
     report_path = None
+    last_output = None
     displayed = {}
     row_ids = {}
-    terminal_states = {'通过', '待复核', '失败', '已停止', '未处理'}
+    retry_states = {'待复核', '失败', '已停止', '未处理'}
+    terminal_states = retry_states | {'通过'}
 
     toolbar = ttk.Frame(form)
     toolbar.pack(fill='x', pady=(0, 8))
@@ -133,7 +137,7 @@ def build_batch_tab(form, window, load_settings, busy):
             entry.focus_set()
 
     def choose_files():
-        nonlocal report_path
+        nonlocal report_path, last_output
         paths = filedialog.askopenfilenames(parent=window, filetypes=[('PDF 文件', '*.pdf')])
         if not paths:
             return
@@ -144,6 +148,8 @@ def build_batch_tab(form, window, load_settings, busy):
         row_ids.clear()
         selected_reason.set('')
         report_path = None
+        last_output = None
+        retry_button.state(['disabled'])
         report_button.state(['disabled'])
         for source in sources:
             show_result(InvoiceResult(source))
@@ -156,10 +162,11 @@ def build_batch_tab(form, window, load_settings, busy):
         except OSError as error:
             messagebox.showerror('查验报告', str(error), parent=window)
 
-    def start():
+    def start(retry=False):
+        nonlocal last_output
         if busy():
             return
-        output = Path(directory.get())
+        output = last_output if retry else Path(directory.get())
         try:
             limit = int(concurrency.get())
             if not 1 <= limit <= 10:
@@ -167,8 +174,25 @@ def build_batch_tab(form, window, load_settings, busy):
         except ValueError:
             messagebox.showinfo('批量查验', '并发数须为 1–10 的整数。', parent=window)
             return
-        if not sources or not directory.get() or not output.is_dir():
+        if not sources or output is None or (not retry and not directory.get()) or not output.is_dir():
             messagebox.showinfo('批量查验', '请选择源发票和有效的保存目录。', parent=window)
+            return
+        if retry:
+            pending = [result.source for result in displayed.values() if result.status in retry_states]
+            if not pending:
+                return
+        else:
+            pending = sources
+        verified = find_verified_invoices(output, pending)
+        results = [InvoiceResult(source) for source in pending if source not in verified]
+        skip_count = len(sources) - len(results)
+        skipped = f' · 已跳过 {skip_count}' if skip_count else ''
+        if not results:
+            for result in verified.values():
+                show_result(result)
+            progress.set(f'全部已查验{skipped}')
+            bar.configure(maximum=skip_count, value=skip_count)
+            retry_button.state(['disabled'])
             return
         try:
             settings = load_settings()
@@ -177,15 +201,15 @@ def build_batch_tab(form, window, load_settings, busy):
             messagebox.showerror('批量查验', str(error), parent=window)
             return
         stop.clear()
+        last_output = output
         busy(True)
-        results = [InvoiceResult(source) for source in sources]
-        for result in results:
+        for result in (*verified.values(), *results):
             show_result(result)
-        for control in (choose_button, folder_button, spin, start_button, report_button):
+        for control in (choose_button, folder_button, spin, start_button, retry_button, report_button):
             control.state(['disabled'])
         stop_button.state(['!disabled'])
         events = queue.Queue()
-        progress.set(f'已完成 0 / {len(results)}')
+        progress.set(f'已完成 0 / {len(results)}{skipped}')
         bar.configure(maximum=len(results), value=0)
 
         def work():
@@ -225,16 +249,18 @@ def build_batch_tab(form, window, load_settings, busy):
                     stop_button.state(['disabled'])
                     if report_path:
                         report_button.state(['!disabled'])
+                    if any(result.status in retry_states for result in displayed.values()):
+                        retry_button.state(['!disabled'])
                     busy(False)
                     counts = {status: sum(result.status == status for result in results) for status in terminal_states}
                     failed = counts['失败'] + counts['未处理'] + counts['已停止']
-                    progress.set(f"通过 {counts['通过']} · 待复核 {counts['待复核']} · 失败或未完成 {failed}")
+                    progress.set(f"通过 {counts['通过']} · 待复核 {counts['待复核']} · 失败或未完成 {failed}{skipped}")
                     bar.configure(value=len(results))
                     if error:
                         messagebox.showerror('批量查验', error, parent=window)
                     return
-            done = sum(result.status in terminal_states for result in displayed.values())
-            progress.set(f'已完成 {done} / {len(results)} · 等待验证码 {len(challenges)}')
+            done = sum(displayed[row_ids[result.source]].status in terminal_states for result in results)
+            progress.set(f'已完成 {done} / {len(results)} · 等待验证码 {len(challenges)}{skipped}')
             bar.configure(value=done)
             window.after(100, poll)
 
@@ -252,6 +278,8 @@ def build_batch_tab(form, window, load_settings, busy):
     choose_button.pack(side='left', padx=(0, 4))
     start_button = ttk.Button(actions, text='开始查验', style='Primary.TButton', command=start)
     start_button.pack(side='left', padx=4)
+    retry_button = ttk.Button(actions, text='重试失败 PDF', state='disabled', command=lambda: start(retry=True))
+    retry_button.pack(side='left', padx=4)
     stop_button = ttk.Button(actions, text='停止', state='disabled', command=stop_batch)
     stop_button.pack(side='left', padx=4)
     report_button = ttk.Button(actions, text='查看报告', state='disabled', command=open_report)

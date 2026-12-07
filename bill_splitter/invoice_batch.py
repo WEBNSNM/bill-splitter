@@ -93,6 +93,32 @@ def write_batch_report(path, results):
                              str(result.output or '')])
 
 
+def find_verified_invoices(directory, sources):
+    candidates = {}
+    for source in sources:
+        try:
+            candidates[source.resolve()] = (source, source.stat().st_mtime_ns)
+        except OSError:
+            continue
+    verified = {}
+    for report in directory.glob('发票查验*/查验报告.csv'):
+        try:
+            report_time = report.stat().st_mtime_ns
+            with report.open(encoding='utf-8-sig', newline='') as stream:
+                for row in csv.DictReader(stream):
+                    if row.get('状态') != '通过' or not row.get('源发票') or not row.get('查验PDF'):
+                        continue
+                    source, modified = candidates.get(Path(row['源发票']).resolve(), (None, None))
+                    if source is None or source in verified or modified > report_time:
+                        continue
+                    saved = Path(row['查验PDF'])
+                    if saved.suffix.lower() == '.pdf' and saved.is_file():
+                        verified[source] = InvoiceResult(source, '已查验', output=saved)
+        except (OSError, UnicodeError, csv.Error):
+            continue
+    return verified
+
+
 def run_invoice(browser, settings, result, target, on_captcha, publish, **callbacks):
     from invoice_browser_test import run
 
@@ -117,8 +143,6 @@ def run_invoice(browser, settings, result, target, on_captcha, publish, **callba
 
 
 def run_batch(results, settings, directory, concurrency, events, stop):
-    from time import monotonic
-
     from playwright.async_api import async_playwright
     from playwright.sync_api import sync_playwright
 
@@ -134,13 +158,9 @@ def run_batch(results, settings, directory, concurrency, events, stop):
             result.status = '等待验证码'
             publish(result)
             events.put(('captcha', result.source, prompt, rule, image, answers))
-            deadline = monotonic() + settings.get('manual_timeout_ms', 180000) / 1000
             while not stop.is_set():
-                remaining = deadline - monotonic()
-                if remaining <= 0:
-                    raise TimeoutError('等待验证码超时')
                 try:
-                    answer = answers.get(timeout=min(0.2, remaining))
+                    answer = answers.get(timeout=0.2)
                 except queue.Empty:
                     continue
                 if not stop.is_set():

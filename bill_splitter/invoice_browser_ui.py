@@ -156,14 +156,9 @@ def open_invoice_browser_test(parent):
             if not sample.is_file() or sample.suffix.lower() != '.pdf':
                 raise ValueError('请选择有效的 PDF 源发票')
             settings = json.loads(config.read_text(encoding='utf-8-sig'))
-            timeout = settings.get('manual_timeout_ms', 180000) / 1000
-
             def on_captcha(prompt, rule, image):
                 completed.put(('captcha', prompt, rule, image))
-                try:
-                    value = answers.get(timeout=timeout)
-                except queue.Empty:
-                    raise TimeoutError('等待输入验证码超时') from None
+                value = answers.get()
                 if value is CANCEL:
                     raise RuntimeError('已取消')
                 return value

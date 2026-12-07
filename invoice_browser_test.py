@@ -755,6 +755,23 @@ def read_imported_fields(page, fields, timeout):
         raise TimeoutError(f'上传接口已返回成功，但网页未在限时内回填发票字段{details}。') from error
 
 
+def wait_for_captcha_answer(page, settings, on_captcha, notice=""):
+    picture = page.locator(settings["captcha_image_selector"]).first
+    max_age = settings.get("manual_timeout_ms", 180000) / 1000
+    refreshes = 0
+    while True:
+        prompt, rule, image, src = read_captcha(page, settings)
+        shown = time.monotonic()
+        code = on_captcha(f"{notice}。{prompt}" if notice else prompt, rule, image)
+        changed = (picture.get_attribute("src") or "") != src
+        if code and not changed and time.monotonic() - shown < max_age:
+            return code, src, prompt, rule, refreshes
+        if not changed:
+            refresh_captcha(page, settings, src)
+        notice = "验证码已更新，请重新输入" if code else ""
+        refreshes += 1
+
+
 def run(browser, settings, sample, report, *, on_manual=None, on_captcha=None, save_as=None,
         on_keep_open=None, on_progress=None, tab_context=None):
     """on_captcha(提示, 规则, 图片字节) 返回人工输入的验证码；返回 None 表示换一张。"""
@@ -861,14 +878,7 @@ def run(browser, settings, sample, report, *, on_manual=None, on_captcha=None, s
             page.locator(settings["test_code_selector"]).fill(settings["test_code"])
         elif captcha_callback:
             # 在自测窗口中显示验证码图片和提示，由人工看图输入
-            refreshes = 0
-            while True:
-                prompt, rule, image, src = read_captcha(page, settings)
-                code = on_captcha(prompt, rule, image)
-                if code:
-                    break
-                refreshes += 1
-                refresh_captcha(page, settings, src)
+            code, src, prompt, rule, refreshes = wait_for_captcha_answer(page, settings, on_captcha)
             report.append({"step": "captcha_prompt", "text": prompt, "rule": rule, "refreshes": refreshes})
             page.locator(settings["test_code_selector"]).fill(code)
         else:
@@ -895,12 +905,7 @@ def run(browser, settings, sample, report, *, on_manual=None, on_captcha=None, s
                 picture = page.locator(settings["captcha_image_selector"]).first
                 if (picture.get_attribute("src") or "") == src:
                     refresh_captcha(page, settings, src)
-                while True:
-                    prompt, rule, image, src = read_captcha(page, settings)
-                    code = on_captcha(f"{error}。{prompt}", rule, image)
-                    if code:
-                        break
-                    refresh_captcha(page, settings, src)
+                code, src, *_ = wait_for_captcha_answer(page, settings, on_captcha, str(error))
                 page.locator(settings["test_code_selector"]).fill(code)
                 if on_progress:
                     on_progress("查验中", None)

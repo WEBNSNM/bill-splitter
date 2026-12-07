@@ -10,6 +10,30 @@ from bill_splitter.invoice_batch import InvoiceResult, VerificationPaused, proce
 
 
 class BatchTests(unittest.IsolatedAsyncioTestCase):
+    def test_history_skips_only_passed_sources_with_saved_pdfs(self):
+        from bill_splitter.invoice_batch import find_verified_invoices
+
+        with tempfile.TemporaryDirectory() as directory:
+            parent = Path(directory)
+            batch = parent / '发票查验2026-12-07'
+            batch.mkdir()
+            source = parent / 'source.pdf'
+            source.touch()
+            saved = batch / 'saved.pdf'
+            saved.touch()
+            missing = parent / 'missing.pdf'
+            failed = parent / 'failed.pdf'
+            same_name = parent / 'other' / source.name
+            write_batch_report(batch / '查验报告.csv', [
+                InvoiceResult(source, '通过', 2, 2, output=saved),
+                InvoiceResult(missing, '通过', 2, 2, output=batch / 'missing.pdf'),
+                InvoiceResult(failed, '失败', output=saved),
+            ])
+            results = find_verified_invoices(parent, [source, missing, failed, same_name])
+            self.assertEqual(set(results), {source})
+            self.assertEqual(results[source].output, saved)
+            self.assertEqual(results[source].status, '已查验')
+
     def test_creates_separate_dated_batch_directories(self):
         from bill_splitter.invoice_batch import create_batch_directory
 
